@@ -1,0 +1,397 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: serlk <22211586+Serlk@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 18:23:37 +0300
+Subject: [PATCH 2/5] tee: tkcore: Add SPDX license identifiers
+
+The files of the TrustKernel driver carry the GPLv2 notice of their
+origin ("version 2 as published by the Free Software Foundation") but no
+SPDX tag, and core/plat.c no header at all. Add
+SPDX-License-Identifier: GPL-2.0-only to each, keeping the notices.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/tee/tkcore/Kconfig                                 | 1 +
+ drivers/tee/tkcore/Makefile                                | 1 +
+ drivers/tee/tkcore/armtz/Makefile                          | 1 +
+ drivers/tee/tkcore/armtz/handle.c                          | 1 +
+ drivers/tee/tkcore/armtz/handle.h                          | 1 +
+ drivers/tee/tkcore/armtz/tee_mem.c                         | 1 +
+ drivers/tee/tkcore/armtz/tee_mem.h                         | 1 +
+ drivers/tee/tkcore/armtz/tee_smc_xfer.c                    | 1 +
+ drivers/tee/tkcore/armtz/tee_tz_drv.c                      | 1 +
+ drivers/tee/tkcore/armtz/tee_tz_op.h                       | 1 +
+ drivers/tee/tkcore/armtz/tee_tz_priv.h                     | 1 +
+ drivers/tee/tkcore/core/Makefile                           | 1 +
+ drivers/tee/tkcore/core/plat.c                             | 1 +
+ drivers/tee/tkcore/core/tee_context.c                      | 1 +
+ drivers/tee/tkcore/core/tee_core.c                         | 1 +
+ drivers/tee/tkcore/core/tee_core_priv.h                    | 1 +
+ drivers/tee/tkcore/core/tee_kernel_api.c                   | 1 +
+ drivers/tee/tkcore/core/tee_procfs.c                       | 1 +
+ drivers/tee/tkcore/core/tee_procfs.h                       | 1 +
+ drivers/tee/tkcore/core/tee_shm.c                          | 1 +
+ drivers/tee/tkcore/core/tee_shm.h                          | 1 +
+ drivers/tee/tkcore/core/tee_supp_com.c                     | 1 +
+ drivers/tee/tkcore/core/tee_supp_com.h                     | 1 +
+ drivers/tee/tkcore/core/tee_sysfs.c                        | 1 +
+ drivers/tee/tkcore/core/tee_sysfs.h                        | 1 +
+ drivers/tee/tkcore/core/tee_wait_queue.c                   | 1 +
+ drivers/tee/tkcore/core/tee_wait_queue.h                   | 1 +
+ drivers/tee/tkcore/include/arm_common/teesmc.h             | 1 +
+ drivers/tee/tkcore/include/linux/tee_client_api.h          | 1 +
+ drivers/tee/tkcore/include/linux/tee_clkmgr.h              | 1 +
+ drivers/tee/tkcore/include/linux/tee_fp.h                  | 1 +
+ drivers/tee/tkcore/include/linux/tee_ioc.h                 | 1 +
+ drivers/tee/tkcore/include/linux/tee_kernel_api.h          | 1 +
+ drivers/tee/tkcore/include/linux/tee_kernel_lowlevel_api.h | 1 +
+ drivers/tee/tkcore/include/linux/tee_pm_sec_call.h         | 1 +
+ drivers/tee/tkcore/include/linux/tee_rpmb.h                | 1 +
+ drivers/tee/tkcore/include/linux/tee_tkcore.h              | 1 +
+ drivers/tee/tkcore/tkcore_version.h                        | 1 +
+ 38 files changed, 38 insertions(+)
+
+diff --git a/drivers/tee/tkcore/Kconfig b/drivers/tee/tkcore/Kconfig
+index f73faff38a16..8fb6ff84e906 100644
+--- a/drivers/tee/tkcore/Kconfig
++++ b/drivers/tee/tkcore/Kconfig
+@@ -1,3 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
+ # Copyright (c) 2015-2018 TrustKernel Incorporated
+ # All Rights Reserved.
+ #
+diff --git a/drivers/tee/tkcore/Makefile b/drivers/tee/tkcore/Makefile
+index a871000d8b0a..9c4d802368f6 100644
+--- a/drivers/tee/tkcore/Makefile
++++ b/drivers/tee/tkcore/Makefile
+@@ -1,3 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
+ # Copyright (c) 2015-2018 TrustKernel Incorporated
+ # All Rights Reserved.
+ #
+diff --git a/drivers/tee/tkcore/armtz/Makefile b/drivers/tee/tkcore/armtz/Makefile
+index c118b9f46f64..c388515cb7ee 100644
+--- a/drivers/tee/tkcore/armtz/Makefile
++++ b/drivers/tee/tkcore/armtz/Makefile
+@@ -1,3 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
+ # Copyright (c) 2015-2018 TrustKernel Incorporated
+ # All Rights Reserved.
+ #
+diff --git a/drivers/tee/tkcore/armtz/handle.c b/drivers/tee/tkcore/armtz/handle.c
+index 6a0ea3fa0a69..f446126afb2f 100644
+--- a/drivers/tee/tkcore/armtz/handle.c
++++ b/drivers/tee/tkcore/armtz/handle.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/armtz/handle.h b/drivers/tee/tkcore/armtz/handle.h
+index 1ad817875f3f..1027e2b6a47b 100644
+--- a/drivers/tee/tkcore/armtz/handle.h
++++ b/drivers/tee/tkcore/armtz/handle.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/armtz/tee_mem.c b/drivers/tee/tkcore/armtz/tee_mem.c
+index db9aee140332..ed8ac7abae22 100644
+--- a/drivers/tee/tkcore/armtz/tee_mem.c
++++ b/drivers/tee/tkcore/armtz/tee_mem.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/armtz/tee_mem.h b/drivers/tee/tkcore/armtz/tee_mem.h
+index 4e8c495e5162..f2c1ddab6ab5 100644
+--- a/drivers/tee/tkcore/armtz/tee_mem.h
++++ b/drivers/tee/tkcore/armtz/tee_mem.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/armtz/tee_smc_xfer.c b/drivers/tee/tkcore/armtz/tee_smc_xfer.c
+index 28c49b08703d..962457ebb250 100644
+--- a/drivers/tee/tkcore/armtz/tee_smc_xfer.c
++++ b/drivers/tee/tkcore/armtz/tee_smc_xfer.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/armtz/tee_tz_drv.c b/drivers/tee/tkcore/armtz/tee_tz_drv.c
+index a4ff7ab23833..d9926313c2c6 100644
+--- a/drivers/tee/tkcore/armtz/tee_tz_drv.c
++++ b/drivers/tee/tkcore/armtz/tee_tz_drv.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2015-2024 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/armtz/tee_tz_op.h b/drivers/tee/tkcore/armtz/tee_tz_op.h
+index 299eadf106fa..1560e60a947d 100644
+--- a/drivers/tee/tkcore/armtz/tee_tz_op.h
++++ b/drivers/tee/tkcore/armtz/tee_tz_op.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/armtz/tee_tz_priv.h b/drivers/tee/tkcore/armtz/tee_tz_priv.h
+index 5ed664978a70..fc7125888d05 100644
+--- a/drivers/tee/tkcore/armtz/tee_tz_priv.h
++++ b/drivers/tee/tkcore/armtz/tee_tz_priv.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/Makefile b/drivers/tee/tkcore/core/Makefile
+index 37bc065b976b..ddca73b11f0e 100644
+--- a/drivers/tee/tkcore/core/Makefile
++++ b/drivers/tee/tkcore/core/Makefile
+@@ -1,3 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
+ # Copyright (c) 2015-2018 TrustKernel Incorporated
+ # All Rights Reserved.
+ #
+diff --git a/drivers/tee/tkcore/core/plat.c b/drivers/tee/tkcore/core/plat.c
+index 20cbc5d2c7f8..d6734d83102d 100644
+--- a/drivers/tee/tkcore/core/plat.c
++++ b/drivers/tee/tkcore/core/plat.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/err.h>
+diff --git a/drivers/tee/tkcore/core/tee_context.c b/drivers/tee/tkcore/core/tee_context.c
+index 1bfce5fd68b2..a0c4ba7d1e2c 100644
+--- a/drivers/tee/tkcore/core/tee_context.c
++++ b/drivers/tee/tkcore/core/tee_context.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_core.c b/drivers/tee/tkcore/core/tee_core.c
+index 3981a46b6b09..170cf68976c0 100644
+--- a/drivers/tee/tkcore/core/tee_core.c
++++ b/drivers/tee/tkcore/core/tee_core.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_core_priv.h b/drivers/tee/tkcore/core/tee_core_priv.h
+index dad702799286..a0169aff3b09 100644
+--- a/drivers/tee/tkcore/core/tee_core_priv.h
++++ b/drivers/tee/tkcore/core/tee_core_priv.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_kernel_api.c b/drivers/tee/tkcore/core/tee_kernel_api.c
+index 0f486b823909..ef70abacf5c5 100644
+--- a/drivers/tee/tkcore/core/tee_kernel_api.c
++++ b/drivers/tee/tkcore/core/tee_kernel_api.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_procfs.c b/drivers/tee/tkcore/core/tee_procfs.c
+index 2636acb220b8..850f20de93c9 100644
+--- a/drivers/tee/tkcore/core/tee_procfs.c
++++ b/drivers/tee/tkcore/core/tee_procfs.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_procfs.h b/drivers/tee/tkcore/core/tee_procfs.h
+index 98a6574c580f..4f294be38c23 100644
+--- a/drivers/tee/tkcore/core/tee_procfs.h
++++ b/drivers/tee/tkcore/core/tee_procfs.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_shm.c b/drivers/tee/tkcore/core/tee_shm.c
+index 02939deef734..4d918fbf4297 100644
+--- a/drivers/tee/tkcore/core/tee_shm.c
++++ b/drivers/tee/tkcore/core/tee_shm.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_shm.h b/drivers/tee/tkcore/core/tee_shm.h
+index 40964ae93f62..4fe45ad4dd75 100644
+--- a/drivers/tee/tkcore/core/tee_shm.h
++++ b/drivers/tee/tkcore/core/tee_shm.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_supp_com.c b/drivers/tee/tkcore/core/tee_supp_com.c
+index 7ff8dc4d3d32..22a566541d97 100644
+--- a/drivers/tee/tkcore/core/tee_supp_com.c
++++ b/drivers/tee/tkcore/core/tee_supp_com.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_supp_com.h b/drivers/tee/tkcore/core/tee_supp_com.h
+index 6d17d8cd937f..f9a2717088bc 100644
+--- a/drivers/tee/tkcore/core/tee_supp_com.h
++++ b/drivers/tee/tkcore/core/tee_supp_com.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_sysfs.c b/drivers/tee/tkcore/core/tee_sysfs.c
+index 98ec59f8f7bb..013a0d76b332 100644
+--- a/drivers/tee/tkcore/core/tee_sysfs.c
++++ b/drivers/tee/tkcore/core/tee_sysfs.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_sysfs.h b/drivers/tee/tkcore/core/tee_sysfs.h
+index 1e8663f1d1a4..f3a377798fc4 100644
+--- a/drivers/tee/tkcore/core/tee_sysfs.h
++++ b/drivers/tee/tkcore/core/tee_sysfs.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_wait_queue.c b/drivers/tee/tkcore/core/tee_wait_queue.c
+index 972d8ec774a7..e9cb638b4ba2 100644
+--- a/drivers/tee/tkcore/core/tee_wait_queue.c
++++ b/drivers/tee/tkcore/core/tee_wait_queue.c
+@@ -1,3 +1,4 @@
++// SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/core/tee_wait_queue.h b/drivers/tee/tkcore/core/tee_wait_queue.h
+index 4793399856cf..59f71a374f6e 100644
+--- a/drivers/tee/tkcore/core/tee_wait_queue.h
++++ b/drivers/tee/tkcore/core/tee_wait_queue.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/include/arm_common/teesmc.h b/drivers/tee/tkcore/include/arm_common/teesmc.h
+index 06bced0f1f88..659d5121e3a7 100644
+--- a/drivers/tee/tkcore/include/arm_common/teesmc.h
++++ b/drivers/tee/tkcore/include/arm_common/teesmc.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/include/linux/tee_client_api.h b/drivers/tee/tkcore/include/linux/tee_client_api.h
+index 7d4029038a15..0f5e9f9b99fb 100644
+--- a/drivers/tee/tkcore/include/linux/tee_client_api.h
++++ b/drivers/tee/tkcore/include/linux/tee_client_api.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/include/linux/tee_clkmgr.h b/drivers/tee/tkcore/include/linux/tee_clkmgr.h
+index 675eace0bace..0b52be941e44 100644
+--- a/drivers/tee/tkcore/include/linux/tee_clkmgr.h
++++ b/drivers/tee/tkcore/include/linux/tee_clkmgr.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/include/linux/tee_fp.h b/drivers/tee/tkcore/include/linux/tee_fp.h
+index 8bc127eef9de..438a68442689 100644
+--- a/drivers/tee/tkcore/include/linux/tee_fp.h
++++ b/drivers/tee/tkcore/include/linux/tee_fp.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/include/linux/tee_ioc.h b/drivers/tee/tkcore/include/linux/tee_ioc.h
+index 90833e5d5dd9..9641aca74fbc 100644
+--- a/drivers/tee/tkcore/include/linux/tee_ioc.h
++++ b/drivers/tee/tkcore/include/linux/tee_ioc.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/include/linux/tee_kernel_api.h b/drivers/tee/tkcore/include/linux/tee_kernel_api.h
+index b3e5f907f28e..7f0b81c8de8c 100644
+--- a/drivers/tee/tkcore/include/linux/tee_kernel_api.h
++++ b/drivers/tee/tkcore/include/linux/tee_kernel_api.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/include/linux/tee_kernel_lowlevel_api.h b/drivers/tee/tkcore/include/linux/tee_kernel_lowlevel_api.h
+index eb39648410a0..ac43e5f6728d 100644
+--- a/drivers/tee/tkcore/include/linux/tee_kernel_lowlevel_api.h
++++ b/drivers/tee/tkcore/include/linux/tee_kernel_lowlevel_api.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/include/linux/tee_pm_sec_call.h b/drivers/tee/tkcore/include/linux/tee_pm_sec_call.h
+index 99689133d753..180d2efd8779 100644
+--- a/drivers/tee/tkcore/include/linux/tee_pm_sec_call.h
++++ b/drivers/tee/tkcore/include/linux/tee_pm_sec_call.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/include/linux/tee_rpmb.h b/drivers/tee/tkcore/include/linux/tee_rpmb.h
+index b6f48802115d..0de7bc39900c 100644
+--- a/drivers/tee/tkcore/include/linux/tee_rpmb.h
++++ b/drivers/tee/tkcore/include/linux/tee_rpmb.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/include/linux/tee_tkcore.h b/drivers/tee/tkcore/include/linux/tee_tkcore.h
+index c516491786d2..ed4f39993554 100644
+--- a/drivers/tee/tkcore/include/linux/tee_tkcore.h
++++ b/drivers/tee/tkcore/include/linux/tee_tkcore.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+diff --git a/drivers/tee/tkcore/tkcore_version.h b/drivers/tee/tkcore/tkcore_version.h
+index df2d175b9de5..6f15c1d6fb84 100644
+--- a/drivers/tee/tkcore/tkcore_version.h
++++ b/drivers/tee/tkcore/tkcore_version.h
+@@ -1,3 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2015-2018 TrustKernel Incorporated
+  * All Rights Reserved.
+-- 
+2.56.0
+

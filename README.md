@@ -30,9 +30,9 @@ your device. Secrets the TEE keeps (secure storage, password handles) stay on yo
   (branch `main`, `tools/titan2-vendor-runtime`, Alpine package from
   `tools/aports/titan2-vendor-runtime`) and **bionic_translation** with the patches in
   `tools/titan2-vendor-runtime/patches/bionic_translation` of that repository.
-- Kernel: [titan2-linux](https://github.com/Serlk/titan2-linux) branch `fingerprint`
-  (see [kernel/README.md](kernel/README.md); config fragment
-  `kernel/titan2-fingerprint.config`).
+- Kernel: [titan2-linux](https://github.com/Serlk/titan2-linux) branch `titan2` with the
+  patches in `kernel/patches/` (`git am`; see [kernel/README.md](kernel/README.md)); config fragment
+  `kernel/titan2-fingerprint.config`.
 - The factory firmware V01.00.14 on the phone (its `system_a`, `system_ext_a`, `vendor_a`
   partitions are the source of the vendor root).
 
@@ -83,7 +83,8 @@ repository.
 
 ## On the phone
 
-1. Kernel, modules and DTB from titan2-linux branch `fingerprint`.
+1. Kernel, modules and DTB from titan2-linux branch `titan2` with `kernel/patches/` and
+   `kernel/titan2-fingerprint.config` (kernel/README.md).
 2. `apk add titan2-fingerprint` (pulls titan2-vendor-runtime and bionic_translation).
 3. Vendor root from your own partitions, e.g. mounted read-only under `/mnt/factory`:
    `t2-vendor-setup /mnt/factory` (uses every list in
@@ -140,7 +141,7 @@ license in an `SPDX-License-Identifier` line (or in `REUSE.toml`); the AOSP head
 
 ## Related repositories
 
-- [titan2-linux](https://github.com/Serlk/titan2-linux): the kernel. Branch `titan2` is the mainline port; branches `camera`, `fingerprint` and `gnss` carry the optional camera, fingerprint and GNSS series on top of it.
+- [titan2-linux](https://github.com/Serlk/titan2-linux): the kernel, branch `titan2` (the mainline port). The optional camera, fingerprint and GNSS kernel parts are not in it: each lives as a patch series in `kernel/patches/` of its own repository below, applied with `git am` on `titan2`.
 - [titan2-boot](https://github.com/Serlk/titan2-boot): the boot menu in `boot_a` (Android and Linux side by side).
 - [titan2-tools](https://github.com/Serlk/titan2-tools): image builders, initramfs, network and disk root, modem, power and sensor services, and the shared `titan2-vendor-runtime`.
 - [titan2-docs](https://github.com/Serlk/titan2-docs): documentation and hardware notes.

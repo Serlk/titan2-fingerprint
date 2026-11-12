@@ -1,0 +1,1088 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: serlk <22211586+Serlk@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 18:23:39 +0300
+Subject: [PATCH 4/5] Input: Add a FocalTech fingerprint sensor control driver
+
+/dev/focaltech_fp with the ioctl ABI of FocalTech's GPL ff_ctl.h, for the
+fingerprint HAL that talks to the sensor itself through the TEE (the
+sensor sits on the TEE-owned SPI): power (vdd-supply), reset through the
+pinctrl states of the factory device tree, the finger interrupt reported
+by poll()/fasync/uevent with a wakeup source, key events, and a sysfs
+"screen" attribute through which user space reports the panel state to
+the HAL. The ioctl semantics follow FocalTech's GPL ff_core.c; no code is
+copied.
+
+irq_trigger= overrides the edge of the interrupt for bring-up experiments
+(0 keeps the DT type).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/input/misc/Kconfig        |  12 +
+ drivers/input/misc/Makefile       |   1 +
+ drivers/input/misc/focaltech_fp.c | 907 ++++++++++++++++++++++++++++++
+ drivers/input/misc/focaltech_fp.h | 109 ++++
+ 4 files changed, 1029 insertions(+)
+ create mode 100644 drivers/input/misc/focaltech_fp.c
+ create mode 100644 drivers/input/misc/focaltech_fp.h
+
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index 1f6c57dba030..8f34f967b87f 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -993,4 +993,16 @@ config INPUT_STPMIC1_ONKEY
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called stpmic1_onkey.
+ 
++config INPUT_FOCALTECH_FP
++	tristate "FocalTech fingerprint sensor control device (TEE-driven sensor)"
++	depends on OF && PINCTRL
++	help
++	  Reset, interrupt, power and navigation-key control of a FocalTech
++	  fingerprint sensor whose SPI bus is owned by the TEE (Unihertz Titan 2,
++	  TrustKernel T6). Exposes /dev/focaltech_fp with the FocalTech HAL ioctl
++	  ABI; capture and matching stay in the TEE (tkcore).
++
++	  To compile this driver as a module, choose M here: the module will be
++	  called focaltech_fp.
++
+ endif
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index 2281d6803fce..ba299250c994 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -95,3 +95,4 @@ obj-$(CONFIG_INPUT_WM831X_ON)		+= wm831x-on.o
+ obj-$(CONFIG_INPUT_XEN_KBDDEV_FRONTEND)	+= xen-kbdfront.o
+ obj-$(CONFIG_INPUT_YEALINK)		+= yealink.o
+ obj-$(CONFIG_INPUT_IDEAPAD_SLIDEBAR)	+= ideapad_slidebar.o
++obj-$(CONFIG_INPUT_FOCALTECH_FP)	+= focaltech_fp.o
+diff --git a/drivers/input/misc/focaltech_fp.c b/drivers/input/misc/focaltech_fp.c
+new file mode 100644
+index 000000000000..b4ead6e41e85
+--- /dev/null
++++ b/drivers/input/misc/focaltech_fp.c
+@@ -0,0 +1,907 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * FocalTech fingerprint sensor, normal-world control driver (Unihertz Titan 2).
++ *
++ * The sensor hangs on an SPI controller that belongs to the TEE (TrustKernel
++ * T6: the "tee-only" spi1 of the factory device tree), so image capture and
++ * matching never touch Linux. This driver owns what the FocalTech HAL asks of the kernel:
++ *   - the reset line (pinctrl states ff_pins_reset_high / ff_pins_reset_low),
++ *   - the finger-detect interrupt (GPIO, ff_pins_irq_as_int), reported as a
++ *     poll()/fasync/uevent event and kept alive with a wakeup source,
++ *   - an optional supply ("vdd"),
++ *   - navigation key events the HAL asks to inject,
++ *   - the control ioctls of /dev/focaltech_fp (focaltech_fp.h).
++ *
++ * The ioctl ABI follows the FocalTech ff_ctl driver (GPL-2.0-or-later,
++ * Copyright (C) 2016-2017 FocalTech Systems Co., Ltd.), the device tree
++ * contract (compatible, pinctrl state names) that of the Titan 2 factory
++ * device tree.
++ * The ioctl semantics the HAL relies on (FF_IOC_RESET_DEVICE_HL takes the
++ * level by value, the finger interrupt is taken on the rising edge whatever
++ * the DT says, the reset/power sequences and their delays, the feature bits)
++ * follow FocalTech's ff_core.c (GPL-2.0, Copyright (c) 2017-2022 FocalTech
++ * Systems), the driver family the Titan 2 factory firmware uses; public
++ * copies e.g. drivers/input/misc/focaltech_fps_mmi/ff_core.c
++ * of MotorolaMobilityLLC/motorola-kernel-modules. No code is copied.
++ *
++ * Copyright (C) 2026 serlk <22211586+Serlk@users.noreply.github.com>
++ */
++
++#include <linux/compat.h>
++#include <linux/delay.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/input.h>
++#include <linux/interrupt.h>
++#include <linux/irq.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
++#include <linux/poll.h>
++#include <linux/regulator/consumer.h>
++#include <linux/sched/signal.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++
++#include "focaltech_fp.h"
++
++#define FF_DRV_NAME	"focaltech_fp"
++#define FF_DRV_VERSION	"v2.1.2-titan2"
++#define FF_FEATURE_VER	0x0101
++/* the factory device tree: spi1 child "focaltech,fpspi", spi-max-frequency 6 MHz */
++#define FF_SPI_CLK_HZ	6000000
++
++/*
++ * Edge the finger interrupt fires on: 0 keeps the type of the DT interrupt
++ * specifier, 1 rising, 2 falling, 3 both edges (IRQF_TRIGGER_RISING/FALLING bits).
++ * The FocalTech driver requests IRQF_TRIGGER_RISING regardless of the DT
++ * (the Titan 2 factory device tree says falling): the sensor raises INT when a finger
++ * lands and holds it high until the TA clears the interrupt status, so a
++ * falling edge never comes while the HAL waits for the first event.
++ * Read at probe.
++ */
++static unsigned int irq_trigger = IRQF_TRIGGER_RISING;
++module_param(irq_trigger, uint, 0444);
++MODULE_PARM_DESC(irq_trigger,
++		 "Finger IRQ type: 0 from DT, 1 rising (default, as FocalTech), 2 falling, 3 both, 4 level high, 8 level low");
++
++/*
++ * Level-triggered experiments (irq_trigger 4/8): the line stays asserted until
++ * the TA clears the chip's interrupt status over SPI, so the handler masks the
++ * IRQ and it is unmasked level_rearm_ms after the HAL fetched the event
++ * (GET_EVENT_INFO), or level_rearm_ms * 10 after the IRQ at the latest.
++ */
++static unsigned int level_rearm_ms = 20;
++module_param(level_rearm_ms, uint, 0644);
++MODULE_PARM_DESC(level_rearm_ms, "Level IRQ: unmask this many ms after GET_EVENT_INFO (x10 without it)");
++
++static bool trace_ioctl;
++module_param(trace_ioctl, bool, 0644);
++MODULE_PARM_DESC(trace_ioctl, "Log every ioctl of /dev/focaltech_fp with its argument and result");
++
++/*
++ * Debug: sample the INT pad (irq-gpios) every line_poll_ms milliseconds and
++ * count its edges independently of the EINT path ("status": line_rises,
++ * line_falls, line_high_ms). 0 = off. Writable at run time.
++ */
++static unsigned int line_poll_ms;
++module_param(line_poll_ms, uint, 0644);
++MODULE_PARM_DESC(line_poll_ms, "Sample the INT line every N ms and count its edges (0 = off)");
++
++struct ff_dev {
++	struct device *dev;
++	struct miscdevice misc;
++	struct pinctrl *pctl;
++	struct pinctrl_state *rst_high;
++	struct pinctrl_state *rst_low;
++	struct pinctrl_state *irq_int;
++	struct regulator *vdd;
++	struct gpio_desc *irq_gpio;	/* optional, read-back only */
++	struct gpio_desc *rst_gpio;	/* optional, read-back only */
++	struct input_dev *input;
++	struct wakeup_source *ws;
++	struct work_struct uevent_work;
++	wait_queue_head_t wq;
++	struct fasync_struct *async;
++	struct mutex lock;		/* ioctl state */
++	spinlock_t evlock;		/* events */
++	unsigned int events;
++	int event_type;
++	int irq;
++	bool irq_enabled;
++	bool irq_wake;
++	bool inited;
++	bool power_on;
++	bool cfg_valid;
++	struct ff_driver_config cfg;
++	int log_level;
++	char vendor_info[FF_HAL_VERSION_LEN];
++	/* level-triggered mode (irq_trigger 4/8) */
++	bool irq_level;
++	unsigned long lvl_masked;	/* bit 0: masked by the handler */
++	struct delayed_work rearm_work;
++	/* debug */
++#define FF_IRQ_LOG	32
++	struct {
++		s64 us;			/* boottime */
++		int line;		/* INT level in the handler */
++		unsigned int events;	/* pending events after this IRQ */
++	} irq_log[FF_IRQ_LOG];
++	unsigned int irq_log_n;
++	unsigned int poll_calls;
++	unsigned int poll_ready;
++	struct delayed_work line_work;
++	int line_last;
++	unsigned int line_rises;
++	unsigned int line_falls;
++	unsigned int line_high_samples;
++	unsigned int line_samples;
++	atomic_t irq_count;
++	ktime_t irq_last;
++	int irq_last_line;
++	bool rst_level;
++	unsigned int ioctl_count;
++	unsigned int last_ioctl_nr;
++	int last_ioctl_ret;
++};
++
++static void ff_post_event(struct ff_dev *ff, unsigned int ev)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&ff->evlock, flags);
++	ff->events |= ev;
++	spin_unlock_irqrestore(&ff->evlock, flags);
++	wake_up_interruptible(&ff->wq);
++	if (ff->async)
++		kill_fasync(&ff->async, SIGIO, POLL_IN);
++}
++
++static irqreturn_t ff_irq(int irq, void *data)
++{
++	struct ff_dev *ff = data;
++
++	unsigned int n;
++
++	if (ff->irq_level && !test_and_set_bit(0, &ff->lvl_masked)) {
++		disable_irq_nosync(irq);
++		schedule_delayed_work(&ff->rearm_work,
++				      msecs_to_jiffies(10 * level_rearm_ms));
++	}
++	n = atomic_inc_return(&ff->irq_count);
++	ff->irq_last = ktime_get_boottime();
++	ff->irq_last_line = ff->irq_gpio ? gpiod_get_value(ff->irq_gpio) : -1;
++	/* the HAL has 2 s to grab its own wakelock (FF_IOC_WAKELOCK_ACQUIRE) */
++	pm_wakeup_ws_event(ff->ws, 2000, false);
++	ff_post_event(ff, FF_POLLEVT_INTERRUPT);
++	n = (n - 1) % FF_IRQ_LOG;
++	ff->irq_log[n].us = ktime_to_us(ff->irq_last);
++	ff->irq_log[n].line = ff->irq_last_line;
++	ff->irq_log[n].events = READ_ONCE(ff->events);
++	ff->irq_log_n++;
++	if (trace_ioctl)
++		dev_info_ratelimited(ff->dev, "IRQ #%u line %d events 0x%x\n",
++				     atomic_read(&ff->irq_count), ff->irq_last_line,
++				     READ_ONCE(ff->events));
++	if (ff->event_type == FF_EVENT_NETLINK || ff->event_type == FF_EVENT_NONE)
++		schedule_work(&ff->uevent_work);
++	return IRQ_HANDLED;
++}
++
++/* the pre-poll HALs listen for KOBJ_CHANGE FF_INTERRUPT on the misc device */
++static void ff_uevent_work(struct work_struct *work)
++{
++	struct ff_dev *ff = container_of(work, struct ff_dev, uevent_work);
++	char *envp[] = { "FF_INTERRUPT", NULL };
++
++	if (ff->misc.this_device)
++		kobject_uevent_env(&ff->misc.this_device->kobj, KOBJ_CHANGE, envp);
++}
++
++static void ff_line_work(struct work_struct *work)
++{
++	struct ff_dev *ff = container_of(work, struct ff_dev, line_work.work);
++	unsigned int ms = READ_ONCE(line_poll_ms);
++	int v;
++
++	if (!ms || !ff->irq_gpio)
++		return;
++	v = gpiod_get_value(ff->irq_gpio);
++	if (v >= 0) {
++		ff->line_samples++;
++		if (v)
++			ff->line_high_samples++;
++		if (ff->line_last >= 0 && v != ff->line_last) {
++			if (v)
++				ff->line_rises++;
++			else
++				ff->line_falls++;
++			if (trace_ioctl)
++				dev_info(ff->dev, "INT line %d -> %d (sample)\n",
++					 ff->line_last, v);
++		}
++		ff->line_last = v;
++	}
++	schedule_delayed_work(&ff->line_work, msecs_to_jiffies(ms));
++}
++
++/* "line_poll" (write N): (re)start the INT line sampler with N ms, 0 stops it */
++static ssize_t line_poll_store(struct device *dev, struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct ff_dev *ff = dev_get_drvdata(dev);
++	unsigned int ms;
++
++	if (kstrtouint(buf, 0, &ms))
++		return -EINVAL;
++	cancel_delayed_work_sync(&ff->line_work);
++	line_poll_ms = ms;
++	ff->line_last = -1;
++	ff->line_rises = ff->line_falls = 0;
++	ff->line_high_samples = ff->line_samples = 0;
++	if (ms)
++		schedule_delayed_work(&ff->line_work, 0);
++	return count;
++}
++static DEVICE_ATTR_WO(line_poll);
++
++/*
++ * enable/disable accounting with the level mode's handler mask (bit 0 of
++ * lvl_masked = one extra disable_irq_nosync() depth taken by the handler).
++ * Called with ff->lock held, as is the rearm work.
++ */
++static void ff_set_irq(struct ff_dev *ff, bool on)
++{
++	if (on == ff->irq_enabled)
++		return;
++	if (on) {
++		enable_irq(ff->irq);
++		if (test_bit(0, &ff->lvl_masked))
++			mod_delayed_work(system_wq, &ff->rearm_work,
++					 msecs_to_jiffies(level_rearm_ms));
++	} else if (!test_and_clear_bit(0, &ff->lvl_masked)) {
++		disable_irq(ff->irq);
++	}
++	ff->irq_enabled = on;
++}
++
++static void ff_rearm_work(struct work_struct *work)
++{
++	struct ff_dev *ff = container_of(work, struct ff_dev, rearm_work.work);
++
++	mutex_lock(&ff->lock);
++	if (ff->irq_enabled && test_and_clear_bit(0, &ff->lvl_masked))
++		enable_irq(ff->irq);
++	mutex_unlock(&ff->lock);
++}
++
++static int ff_set_power(struct ff_dev *ff, bool on)
++{
++	int ret = 0;
++
++	if (!ff->vdd || on == ff->power_on)
++		return 0;
++	if (on)
++		ret = regulator_enable(ff->vdd);
++	else
++		ret = regulator_disable(ff->vdd);
++	if (ret)
++		dev_err(ff->dev, "regulator %s: %d\n", on ? "enable" : "disable", ret);
++	else
++		ff->power_on = on;
++	return ret;
++}
++
++static int ff_reset_level(struct ff_dev *ff, bool high)
++{
++	int ret = pinctrl_select_state(ff->pctl, high ? ff->rst_high : ff->rst_low);
++
++	if (!ret)
++		ff->rst_level = high;
++	return ret;
++}
++
++/* FF_IOC_RESET_DEVICE: low, 10 ms, high (as the FocalTech driver) */
++static int ff_reset(struct ff_dev *ff)
++{
++	int ret;
++
++	ret = ff_reset_level(ff, false);
++	if (ret)
++		return ret;
++	msleep(10);
++	return ff_reset_level(ff, true);
++}
++
++/*
++ * Power-up as the FocalTech power sequence: reset low, 5 ms, supply on,
++ * 10 ms, reset high, 10 ms. Power-down: reset low, 5 ms, supply off.
++ */
++static int ff_power_sequence(struct ff_dev *ff, bool on)
++{
++	int ret;
++
++	ret = ff_reset_level(ff, false);
++	if (ret)
++		return ret;
++	usleep_range(5000, 6000);
++	ret = ff_set_power(ff, on);
++	if (ret || !on)
++		return ret;
++	msleep(10);
++	ret = ff_reset_level(ff, true);
++	msleep(10);
++	return ret;
++}
++
++static int ff_keycode_ok(int code)
++{
++	return code > 0 && code < KEY_MAX;
++}
++
++static int ff_register_input(struct ff_dev *ff)
++{
++	struct input_dev *input;
++	static const int defaults[] = {
++		KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, KEY_HOMEPAGE,
++		KEY_BACK, KEY_MENU, KEY_POWER, KEY_WAKEUP,
++	};
++	const int *cfg = &ff->cfg.keycode_nav_left;
++	int i, ret;
++
++	if (ff->input)
++		return 0;
++
++	input = devm_input_allocate_device(ff->dev);
++	if (!input)
++		return -ENOMEM;
++	input->name = "ff_key";
++	input->phys = FF_DRV_NAME "/input0";
++	input->id.bustype = BUS_HOST;
++	for (i = 0; i < ARRAY_SIZE(defaults); i++)
++		input_set_capability(input, EV_KEY, defaults[i]);
++	if (ff->cfg_valid) {
++		/* keycode_nav_left .. keycode_simulation are consecutive in the config */
++		for (i = 0; i < 8; i++)
++			if (ff_keycode_ok(cfg[i]))
++				input_set_capability(input, EV_KEY, cfg[i]);
++	}
++	ret = input_register_device(input);
++	if (ret) {
++		dev_err(ff->dev, "input_register_device: %d\n", ret);
++		return ret;
++	}
++	ff->input = input;
++	return 0;
++}
++
++static int ff_init_driver(struct ff_dev *ff)
++{
++	int ret;
++
++	ret = pinctrl_select_state(ff->pctl, ff->irq_int);
++	if (ret) {
++		dev_err(ff->dev, "pinctrl irq state: %d\n", ret);
++		return ret;
++	}
++	/*
++	 * As the FocalTech driver: INIT_DRIVER only claims the pins and the
++	 * IRQ; the supply stays as it is. The HAL powers the chip itself right
++	 * after (factory firmware boot log and an ioctl trace: DISABLE_IRQ, RESET_DEVICE
++	 * while unpowered, ENABLE_POWER, 3x RESET_DEVICE, ENABLE_IRQ), so the
++	 * sensor gets the real off->on cycle the HAL means by
++	 * "enable_re_power_b4_probing".
++	 */
++	ret = ff_register_input(ff);
++	if (ret)
++		return ret;
++	if (!ff->irq_wake) {
++		ret = enable_irq_wake(ff->irq);
++		if (ret)
++			dev_warn(ff->dev, "enable_irq_wake: %d\n", ret);
++		else
++			ff->irq_wake = true;
++	}
++	ff_set_irq(ff, true);
++	/*
++	 * No screen event here: the HAL handles events only once its TA session
++	 * is up (seen as handle_driver_event() = -205 on the bench); the
++	 * compositor reports the panel state through the sysfs "screen" file.
++	 */
++	ff->inited = true;
++	dev_info(ff->dev, "driver initialized (irq %d)\n", ff->irq);
++	return 0;
++}
++
++static int ff_free_driver(struct ff_dev *ff)
++{
++	ff_set_irq(ff, false);
++	if (ff->irq_wake) {
++		disable_irq_wake(ff->irq);
++		ff->irq_wake = false;
++	}
++	/* as the FocalTech driver: reset low, 5 ms, supply off */
++	if (ff->power_on)
++		ff_power_sequence(ff, false);
++	ff->inited = false;
++	return 0;
++}
++
++static const char *ff_ioctl_name(unsigned int cmd)
++{
++	switch (cmd) {
++	case FF_IOC_INIT_DRIVER: return "INIT_DRIVER";
++	case FF_IOC_FREE_DRIVER: return "FREE_DRIVER";
++	case FF_IOC_RESET_DEVICE: return "RESET_DEVICE";
++	case FF_IOC_RESET_DEVICE_HL: return "RESET_DEVICE_HL";
++	case FF_IOC_ENABLE_IRQ: return "ENABLE_IRQ";
++	case FF_IOC_DISABLE_IRQ: return "DISABLE_IRQ";
++	case FF_IOC_ENABLE_SPI_CLK: return "ENABLE_SPI_CLK";
++	case FF_IOC_DISABLE_SPI_CLK: return "DISABLE_SPI_CLK";
++	case FF_IOC_ENABLE_POWER: return "ENABLE_POWER";
++	case FF_IOC_DISABLE_POWER: return "DISABLE_POWER";
++	case FF_IOC_REPORT_KEY_EVENT: return "REPORT_KEY_EVENT";
++	case FF_IOC_SYNC_CONFIG: return "SYNC_CONFIG";
++	case FF_IOC_GET_VERSION: return "GET_VERSION";
++	case FF_IOC_SET_VENDOR_INFO: return "SET_VENDOR_INFO";
++	case FF_IOC_WAKELOCK_ACQUIRE: return "WAKELOCK_ACQUIRE";
++	case FF_IOC_WAKELOCK_RELEASE: return "WAKELOCK_RELEASE";
++	case FF_IOC_UNPROBE: return "UNPROBE";
++	case FF_IOC_SET_LOGLEVEL: return "SET_LOGLEVEL";
++	case FF_IOC_GET_LOGLEVEL: return "GET_LOGLEVEL";
++	case FF_IOC_GET_FEATURE: return "GET_FEATURE";
++	case FF_IOC_SET_EVENT_TYPE: return "SET_EVENT_TYPE";
++	case FF_IOC_GET_EVENT_TYPE: return "GET_EVENT_TYPE";
++	case FF_IOC_GET_EVENT_INFO: return "GET_EVENT_INFO";
++	case FF_IOC_GET_SPICLK_HZ: return "GET_SPICLK_HZ";
++	default: return "?";
++	}
++}
++
++static long ff_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++	struct ff_dev *ff = container_of(filp->private_data, struct ff_dev, misc);
++	void __user *uarg = (void __user *)arg;
++	unsigned long flags;
++	int ret = 0;
++	u32 val = 0;
++
++	mutex_lock(&ff->lock);
++	switch (cmd) {
++	case FF_IOC_INIT_DRIVER:
++		if (ff->inited)
++			ff_free_driver(ff);
++		ret = ff_init_driver(ff);
++		break;
++	case FF_IOC_FREE_DRIVER:
++		if (ff->inited)
++			ret = ff_free_driver(ff);
++		break;
++	case FF_IOC_RESET_DEVICE:
++		ret = ff_reset(ff);
++		break;
++	case FF_IOC_RESET_DEVICE_HL:
++		/*
++		 * The level is the argument itself (FocalTech: ff_set_reset(!!arg)),
++		 * the HAL passes 0 or 1. Anything larger is taken as a pointer to a
++		 * __u32, as the _IOW() encoding would suggest.
++		 */
++		if (arg > 1) {
++			if (get_user(val, (u32 __user *)uarg)) {
++				ret = -EFAULT;
++				break;
++			}
++		} else {
++			val = arg;
++		}
++		ret = ff_reset_level(ff, val != 0);
++		break;
++	case FF_IOC_ENABLE_IRQ:
++		ff_set_irq(ff, true);
++		break;
++	case FF_IOC_DISABLE_IRQ:
++		ff_set_irq(ff, false);
++		break;
++	case FF_IOC_ENABLE_SPI_CLK:
++	case FF_IOC_DISABLE_SPI_CLK:
++		/* the SPI clock is gated by the TEE clock manager (tkcore) */
++		break;
++	case FF_IOC_ENABLE_POWER:
++		ret = ff_set_power(ff, true);
++		break;
++	case FF_IOC_DISABLE_POWER:
++		ret = ff_set_power(ff, false);
++		break;
++	case FF_IOC_REPORT_KEY_EVENT: {
++		struct ff_key_event kev;
++
++		if (copy_from_user(&kev, uarg, sizeof(kev))) {
++			ret = -EFAULT;
++			break;
++		}
++		if (!ff->input || !ff_keycode_ok(kev.code)) {
++			ret = -EINVAL;
++			break;
++		}
++		input_report_key(ff->input, kev.code, kev.value);
++		input_sync(ff->input);
++		break;
++	}
++	case FF_IOC_SYNC_CONFIG:
++		if (copy_from_user(&ff->cfg, uarg, sizeof(ff->cfg))) {
++			ret = -EFAULT;
++			break;
++		}
++		ff->cfg_valid = true;
++		ff->log_level = ff->cfg.log_level;
++		break;
++	case FF_IOC_GET_VERSION: {
++		char ver[FF_DRV_VERSION_LEN] = FF_DRV_VERSION;
++
++		if (copy_to_user(uarg, ver, sizeof(ver)))
++			ret = -EFAULT;
++		break;
++	}
++	case FF_IOC_SET_VENDOR_INFO:
++		if (copy_from_user(ff->vendor_info, uarg, sizeof(ff->vendor_info) - 1))
++			ret = -EFAULT;
++		ff->vendor_info[sizeof(ff->vendor_info) - 1] = '\0';
++		break;
++	case FF_IOC_WAKELOCK_ACQUIRE:
++		if (copy_from_user(&val, uarg, sizeof(val)))
++			ret = -EFAULT;
++		else if (val)
++			pm_wakeup_ws_event(ff->ws, val, false);
++		else
++			__pm_stay_awake(ff->ws);
++		break;
++	case FF_IOC_WAKELOCK_RELEASE:
++		__pm_relax(ff->ws);
++		break;
++	case FF_IOC_UNPROBE:
++		break;
++	case FF_IOC_SET_LOGLEVEL:
++		if (copy_from_user(&ff->log_level, uarg, sizeof(int)))
++			ret = -EFAULT;
++		break;
++	case FF_IOC_GET_LOGLEVEL:
++		if (copy_to_user(uarg, &ff->log_level, sizeof(int)))
++			ret = -EFAULT;
++		break;
++	case FF_IOC_GET_FEATURE: {
++		/* factory firmware probe log: "spiclk:0, screen on/off:1", power not constant */
++		struct ff_feature f = {
++			.ver = FF_FEATURE_VER,
++			.fbs_power_const = !ff->vdd,
++			.fbs_wakelock = 1,
++			.fbs_screen_onoff = 1,
++			.fbs_pollevt = 1,
++			.fbs_reset_hl = 1,
++			.fbs_spiclk = 0,
++			.fbs_spiclk_hz = 0,
++		};
++
++		if (copy_to_user(uarg, &f, sizeof(f)))
++			ret = -EFAULT;
++		break;
++	}
++	case FF_IOC_SET_EVENT_TYPE:
++		if (copy_from_user(&ff->event_type, uarg, sizeof(int)))
++			ret = -EFAULT;
++		break;
++	case FF_IOC_GET_EVENT_TYPE:
++		if (copy_to_user(uarg, &ff->event_type, sizeof(int)))
++			ret = -EFAULT;
++		break;
++	case FF_IOC_GET_SPICLK_HZ:
++		val = FF_SPI_CLK_HZ;
++		if (copy_to_user(uarg, &val, sizeof(val)))
++			ret = -EFAULT;
++		break;
++	case FF_IOC_GET_EVENT_INFO: {
++		int ev;
++
++		spin_lock_irqsave(&ff->evlock, flags);
++		ev = ff->events;
++		ff->events = 0;
++		spin_unlock_irqrestore(&ff->evlock, flags);
++		if (copy_to_user(uarg, &ev, sizeof(ev)))
++			ret = -EFAULT;
++		/* the traced value: what the HAL got (0 = woke without an event) */
++		val = ev;
++		if (test_bit(0, &ff->lvl_masked))
++			mod_delayed_work(system_wq, &ff->rearm_work,
++					 msecs_to_jiffies(level_rearm_ms));
++		break;
++	}
++	default:
++		/* the FocalTech driver answers unknown commands with -EINVAL */
++		ret = -EINVAL;
++		break;
++	}
++	ff->ioctl_count++;
++	ff->last_ioctl_nr = _IOC_NR(cmd);
++	ff->last_ioctl_ret = ret;
++	mutex_unlock(&ff->lock);
++	if (trace_ioctl && cmd == FF_IOC_GET_EVENT_INFO)
++		dev_info(ff->dev, "ioctl %s -> %d events 0x%x (irq_count %d)\n",
++			 ff_ioctl_name(cmd), ret, val, atomic_read(&ff->irq_count));
++	else if (trace_ioctl)
++		dev_info(ff->dev, "ioctl %s (0x%08x) arg 0x%lx -> %d\n",
++			 ff_ioctl_name(cmd), cmd, arg, ret);
++	return ret;
++}
++
++static __poll_t ff_poll(struct file *filp, poll_table *wait)
++{
++	struct ff_dev *ff = container_of(filp->private_data, struct ff_dev, misc);
++	__poll_t mask = 0;
++
++	poll_wait(filp, &ff->wq, wait);
++	if (READ_ONCE(ff->events))
++		mask |= EPOLLIN | EPOLLRDNORM;
++	ff->poll_calls++;
++	if (mask) {
++		ff->poll_ready++;
++		if (trace_ioctl)
++			dev_info(ff->dev, "poll -> ready, events 0x%x (pid %d %s)\n",
++				 READ_ONCE(ff->events), task_pid_nr(current), current->comm);
++	}
++	return mask;
++}
++
++static int ff_fasync(int fd, struct file *filp, int on)
++{
++	struct ff_dev *ff = container_of(filp->private_data, struct ff_dev, misc);
++
++	return fasync_helper(fd, filp, on, &ff->async);
++}
++
++static int ff_release(struct inode *inode, struct file *filp)
++{
++	return ff_fasync(-1, filp, 0);
++}
++
++static const struct file_operations ff_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = ff_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++	.poll = ff_poll,
++	.fasync = ff_fasync,
++	.release = ff_release,
++};
++
++/* "screen" (0/1): the compositor tells the HAL whether the panel is on */
++static ssize_t screen_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct ff_dev *ff = dev_get_drvdata(dev);
++	bool on;
++
++	if (kstrtobool(buf, &on))
++		return -EINVAL;
++	ff_post_event(ff, on ? FF_POLLEVT_SCREEN_ON : FF_POLLEVT_SCREEN_OFF);
++	return count;
++}
++static DEVICE_ATTR_WO(screen);
++
++static ssize_t vendor_info_show(struct device *dev, struct device_attribute *attr,
++				char *buf)
++{
++	struct ff_dev *ff = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", ff->vendor_info);
++}
++static DEVICE_ATTR_RO(vendor_info);
++
++/*
++ * "status" (debug): driver state, interrupt count and the live levels of the
++ * INT and RST pads (DT irq-gpios / reset-gpios, read-back only; -1 = not
++ * described). Read it with a finger on and off the sensor to see whether the
++ * chip drives INT at all.
++ */
++static ssize_t status_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct ff_dev *ff = dev_get_drvdata(dev);
++	s64 last_ms = ff->irq_last ? ktime_to_ms(ff->irq_last) : -1;
++
++	return sysfs_emit(buf,
++			  "inited %d power %d irq %d enabled %d wake %d trigger 0x%x\n"
++			  "irq_count %d last_ms %lld line_at_irq %d\n"
++			  "int_line %d rst_line %d rst_set %d\n"
++			  "event_type %d events 0x%x\n"
++			  "ioctls %u last_nr 0x%02x last_ret %d\n"
++			  "line_poll_ms %u line_rises %u line_falls %u line_high %u/%u\n"
++			  "poll_calls %u poll_ready %u level %d lvl_masked %lu\n",
++			  ff->inited, ff->power_on, ff->irq, ff->irq_enabled,
++			  ff->irq_wake, irq_get_trigger_type(ff->irq),
++			  atomic_read(&ff->irq_count), last_ms, ff->irq_last_line,
++			  ff->irq_gpio ? gpiod_get_value(ff->irq_gpio) : -1,
++			  ff->rst_gpio ? gpiod_get_value(ff->rst_gpio) : -1,
++			  ff->rst_level, ff->event_type, READ_ONCE(ff->events),
++			  ff->ioctl_count, ff->last_ioctl_nr, ff->last_ioctl_ret,
++			  line_poll_ms, ff->line_rises, ff->line_falls,
++			  ff->line_high_samples, ff->line_samples,
++			  ff->poll_calls, ff->poll_ready, ff->irq_level, ff->lvl_masked);
++}
++static DEVICE_ATTR_RO(status);
++
++/* "irq_log" (debug): the last 32 IRQs, oldest first: boottime us, INT level, events */
++static ssize_t irq_log_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct ff_dev *ff = dev_get_drvdata(dev);
++	unsigned int n = min_t(unsigned int, ff->irq_log_n, FF_IRQ_LOG);
++	unsigned int total = atomic_read(&ff->irq_count), i;
++	int len = 0;
++
++	for (i = 0; i < n; i++) {
++		unsigned int k = (total - n + i) % FF_IRQ_LOG;
++
++		len += sysfs_emit_at(buf, len, "#%u %lld.%06lld line %d events 0x%x\n",
++				     total - n + i + 1, ff->irq_log[k].us / 1000000,
++				     ff->irq_log[k].us % 1000000, ff->irq_log[k].line,
++				     ff->irq_log[k].events);
++	}
++	return len;
++}
++static DEVICE_ATTR_RO(irq_log);
++
++static struct attribute *ff_attrs[] = {
++	&dev_attr_screen.attr,
++	&dev_attr_vendor_info.attr,
++	&dev_attr_status.attr,
++	&dev_attr_line_poll.attr,
++	&dev_attr_irq_log.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(ff);
++
++static int ff_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ff_dev *ff;
++	int ret;
++
++	ff = devm_kzalloc(dev, sizeof(*ff), GFP_KERNEL);
++	if (!ff)
++		return -ENOMEM;
++	ff->dev = dev;
++	mutex_init(&ff->lock);
++	spin_lock_init(&ff->evlock);
++	init_waitqueue_head(&ff->wq);
++	INIT_WORK(&ff->uevent_work, ff_uevent_work);
++	ff->event_type = FF_EVENT_POLL;
++	atomic_set(&ff->irq_count, 0);
++	INIT_DELAYED_WORK(&ff->line_work, ff_line_work);
++	ff->line_last = -1;
++	platform_set_drvdata(pdev, ff);
++
++	ff->pctl = devm_pinctrl_get(dev);
++	if (IS_ERR(ff->pctl))
++		return dev_err_probe(dev, PTR_ERR(ff->pctl), "pinctrl\n");
++	ff->rst_high = pinctrl_lookup_state(ff->pctl, "ff_pins_reset_high");
++	ff->rst_low = pinctrl_lookup_state(ff->pctl, "ff_pins_reset_low");
++	ff->irq_int = pinctrl_lookup_state(ff->pctl, "ff_pins_irq_as_int");
++	if (IS_ERR(ff->rst_high) || IS_ERR(ff->rst_low) || IS_ERR(ff->irq_int))
++		return dev_err_probe(dev, -EINVAL, "pinctrl states ff_pins_* missing\n");
++
++	ff->vdd = devm_regulator_get_optional(dev, "vdd");
++	if (IS_ERR(ff->vdd)) {
++		if (PTR_ERR(ff->vdd) == -EPROBE_DEFER)
++			return -EPROBE_DEFER;
++		ff->vdd = NULL;
++	}
++
++	/*
++	 * Optional read-back of the pads (GPIO18 INT, GPIO1 RST). Both stay
++	 * under pinctrl control: the GPIO function is the same mux, input/ASIS
++	 * leave the direction alone.
++	 */
++	ff->irq_gpio = devm_gpiod_get_optional(dev, "irq", GPIOD_IN);
++	if (IS_ERR(ff->irq_gpio)) {
++		if (PTR_ERR(ff->irq_gpio) == -EPROBE_DEFER)
++			return -EPROBE_DEFER;
++		dev_warn(dev, "irq-gpios: %ld\n", PTR_ERR(ff->irq_gpio));
++		ff->irq_gpio = NULL;
++	}
++	ff->rst_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_ASIS);
++	if (IS_ERR(ff->rst_gpio)) {
++		if (PTR_ERR(ff->rst_gpio) == -EPROBE_DEFER)
++			return -EPROBE_DEFER;
++		dev_warn(dev, "reset-gpios: %ld\n", PTR_ERR(ff->rst_gpio));
++		ff->rst_gpio = NULL;
++	}
++
++	ff->irq = platform_get_irq(pdev, 0);
++	if (ff->irq < 0)
++		return ff->irq;
++	/* type and polarity come from the interrupt specifier unless overridden */
++	switch (irq_trigger) {
++	case 0: case IRQF_TRIGGER_RISING: case IRQF_TRIGGER_FALLING:
++	case IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING:
++		break;
++	case IRQF_TRIGGER_HIGH: case IRQF_TRIGGER_LOW:
++		ff->irq_level = true;
++		break;
++	default:
++		return dev_err_probe(dev, -EINVAL, "irq_trigger %u\n", irq_trigger);
++	}
++	INIT_DELAYED_WORK(&ff->rearm_work, ff_rearm_work);
++	ret = devm_request_irq(dev, ff->irq, ff_irq, IRQF_NO_AUTOEN | irq_trigger,
++			       FF_DRV_NAME, ff);
++	if (ret)
++		return dev_err_probe(dev, ret, "request_irq %d\n", ff->irq);
++	device_init_wakeup(dev, true);
++
++	ff->ws = wakeup_source_register(dev, FF_DRV_NAME);
++	if (!ff->ws)
++		return -ENOMEM;
++
++	/* keep the sensor out of reset so the TEE can probe it any time */
++	ret = pinctrl_select_state(ff->pctl, ff->irq_int);
++	if (!ret)
++		ret = ff_reset_level(ff, true);
++	if (ret)
++		dev_warn(dev, "initial pin state: %d\n", ret);
++
++	ff->misc.minor = MISC_DYNAMIC_MINOR;
++	ff->misc.name = FF_DRV_NAME;
++	ff->misc.fops = &ff_fops;
++	ff->misc.parent = dev;
++	ff->misc.groups = ff_groups;
++	ret = misc_register(&ff->misc);
++	if (ret) {
++		wakeup_source_unregister(ff->ws);
++		return dev_err_probe(dev, ret, "misc_register\n");
++	}
++	dev_set_drvdata(ff->misc.this_device, ff);
++	if (line_poll_ms && ff->irq_gpio)
++		schedule_delayed_work(&ff->line_work, msecs_to_jiffies(line_poll_ms));
++	dev_info(dev, "FocalTech fingerprint control device ready, irq %d trigger 0x%x%s\n",
++		 ff->irq, irq_get_trigger_type(ff->irq), ff->vdd ? ", vdd supply" : "");
++	return 0;
++}
++
++static void ff_remove(struct platform_device *pdev)
++{
++	struct ff_dev *ff = platform_get_drvdata(pdev);
++
++	mutex_lock(&ff->lock);
++	if (ff->inited)
++		ff_free_driver(ff);
++	mutex_unlock(&ff->lock);
++	misc_deregister(&ff->misc);
++	cancel_delayed_work_sync(&ff->line_work);
++	cancel_delayed_work_sync(&ff->rearm_work);
++	cancel_work_sync(&ff->uevent_work);
++	ff_set_power(ff, false);
++	wakeup_source_unregister(ff->ws);
++}
++
++static const struct of_device_id ff_of_match[] = {
++	{ .compatible = "focaltech,focaltech_fp" },
++	{ .compatible = "focaltech,fp" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ff_of_match);
++
++static struct platform_driver ff_driver = {
++	.probe = ff_probe,
++	.remove = ff_remove,
++	.driver = {
++		.name = FF_DRV_NAME,
++		.of_match_table = ff_of_match,
++	},
++};
++module_platform_driver(ff_driver);
++
++MODULE_DESCRIPTION("FocalTech fingerprint sensor control driver (TEE-owned SPI)");
++MODULE_AUTHOR("serlk <22211586+Serlk@users.noreply.github.com>");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/input/misc/focaltech_fp.h b/drivers/input/misc/focaltech_fp.h
+new file mode 100644
+index 000000000000..5204ed77387c
+--- /dev/null
++++ b/drivers/input/misc/focaltech_fp.h
+@@ -0,0 +1,109 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * User space control ABI of the FocalTech fingerprint driver (/dev/focaltech_fp),
++ * as used by the FocalTech fingerprint HAL. Constants and structures follow the
++ * FocalTech ff_ctl.h driver header:
++ *   Copyright (C) 2016-2017 FocalTech Systems Co., Ltd. All Rights Reserved.
++ *   (GPL-2.0-or-later, shipped in GPL Android kernel trees, e.g. drivers/input/
++ *   fingerprint/focaltech_tee/ff_ctl.h of the Volla MT6789 kernel), and its
++ *   successor ff_core.h (Copyright (c) 2017-2022 FocalTech Systems, GPL-2.0;
++ *   e.g. drivers/input/misc/focaltech_fps_mmi/ff_core.h of
++ *   MotorolaMobilityLLC/motorola-kernel-modules) for FF_IOC_GET_SPICLK_HZ
++ * Titan 2 adaptation: Copyright (C) 2026 serlk <22211586+Serlk@users.noreply.github.com>
++ */
++#ifndef _FOCALTECH_FP_H
++#define _FOCALTECH_FP_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define FF_DRV_VERSION_LEN	32
++#define FF_HAL_VERSION_LEN	64
++
++struct ff_key_event {
++	__u32 code;
++	__s32 value;
++};
++
++/* FF_IOC_SYNC_CONFIG: the HAL hands over its driver section of ff_config.json */
++struct ff_driver_config {
++	__u8 enable_fasync;
++	__s32 keycode_nav_left;
++	__s32 keycode_nav_right;
++	__s32 keycode_nav_up;
++	__s32 keycode_nav_down;
++	__s32 keycode_double_click;
++	__s32 keycode_click;
++	__s32 keycode_long_press;
++	__s32 keycode_simulation;
++	/* REE emulation through /dev/spidevB.C: not used with a TEE */
++	__u8 enable_spidev;
++	__s32 spidev_bus;
++	__s32 spidev_c_s;
++	/* legacy GPIO numbers for drivers without device tree */
++	__s32 gpio_mosi_pin;
++	__s32 gpio_miso_pin;
++	__s32 gpio_ck_pin;
++	__s32 gpio_cs_pin;
++	__s32 gpio_rst_pin;
++	__s32 gpio_int_pin;
++	__s32 gpio_power_pin;
++	__s32 gpio_iovcc_pin;
++	__s32 log_level;
++	__u8 logcat_driver;
++};
++
++/* FF_IOC_GET_EVENT_INFO bits (event type FF_EVENT_POLL) */
++#define FF_POLLEVT_INTERRUPT	BIT(0)
++#define FF_POLLEVT_SCREEN_ON	BIT(1)
++#define FF_POLLEVT_SCREEN_OFF	BIT(2)
++
++/* FF_IOC_SET_EVENT_TYPE */
++#define FF_EVENT_NONE		0
++#define FF_EVENT_FASYNC		1
++#define FF_EVENT_NETLINK	2
++#define FF_EVENT_POLL		3
++
++/* FF_IOC_GET_FEATURE */
++struct ff_feature {
++	__u16 ver;
++	__u16 reserved1;
++	__u32 fbs_power_const:1;
++	__u32 fbs_wakelock:1;
++	__u32 fbs_screen_onoff:1;
++	__u32 fbs_pollevt:1;
++	__u32 fbs_reset_hl:1;
++	__u32 fbs_spiclk:1;
++	__u32 fbs_spiclk_hz:1;
++	__u32 fbs_unused:25;
++	__u32 reserved2[32];
++};
++
++#define FF_IOC_MAGIC		'f'
++#define FF_IOC_INIT_DRIVER	_IO(FF_IOC_MAGIC, 0x00)
++#define FF_IOC_FREE_DRIVER	_IO(FF_IOC_MAGIC, 0x01)
++#define FF_IOC_RESET_DEVICE	_IO(FF_IOC_MAGIC, 0x02)
++/* the level travels in the ioctl argument itself (0/1), not behind a pointer */
++#define FF_IOC_RESET_DEVICE_HL	_IOW(FF_IOC_MAGIC, 0x02, __u32)
++#define FF_IOC_ENABLE_IRQ	_IO(FF_IOC_MAGIC, 0x03)
++#define FF_IOC_DISABLE_IRQ	_IO(FF_IOC_MAGIC, 0x04)
++#define FF_IOC_ENABLE_SPI_CLK	_IO(FF_IOC_MAGIC, 0x05)
++#define FF_IOC_DISABLE_SPI_CLK	_IO(FF_IOC_MAGIC, 0x06)
++#define FF_IOC_ENABLE_POWER	_IO(FF_IOC_MAGIC, 0x07)
++#define FF_IOC_DISABLE_POWER	_IO(FF_IOC_MAGIC, 0x08)
++#define FF_IOC_REPORT_KEY_EVENT	_IOW(FF_IOC_MAGIC, 0x09, struct ff_key_event)
++#define FF_IOC_SYNC_CONFIG	_IOWR(FF_IOC_MAGIC, 0x0a, struct ff_driver_config)
++#define FF_IOC_GET_VERSION	_IOR(FF_IOC_MAGIC, 0x0b, const char)
++#define FF_IOC_SET_VENDOR_INFO	_IOW(FF_IOC_MAGIC, 0x0c, const char)
++#define FF_IOC_WAKELOCK_ACQUIRE	_IOW(FF_IOC_MAGIC, 0x0d, __u32)
++#define FF_IOC_WAKELOCK_RELEASE	_IO(FF_IOC_MAGIC, 0x0e)
++#define FF_IOC_UNPROBE		_IO(FF_IOC_MAGIC, 0x0f)
++#define FF_IOC_SET_LOGLEVEL	_IOW(FF_IOC_MAGIC, 0x10, int)
++#define FF_IOC_GET_LOGLEVEL	_IOR(FF_IOC_MAGIC, 0x10, int)
++#define FF_IOC_GET_FEATURE	_IOR(FF_IOC_MAGIC, 0x11, struct ff_feature)
++#define FF_IOC_SET_EVENT_TYPE	_IOW(FF_IOC_MAGIC, 0x12, int)
++#define FF_IOC_GET_EVENT_TYPE	_IOR(FF_IOC_MAGIC, 0x12, int)
++#define FF_IOC_GET_EVENT_INFO	_IOR(FF_IOC_MAGIC, 0x13, int)
++#define FF_IOC_GET_SPICLK_HZ	_IOR(FF_IOC_MAGIC, 0x14, __u32)
++
++#endif /* _FOCALTECH_FP_H */
+-- 
+2.56.0
+
