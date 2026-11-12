@@ -89,8 +89,9 @@ install: all
 	install -Dm644 files/fingerprint.props $(SHARE)/props.d/fingerprint.props
 
 dist:
-	tar -C .. --exclude=.git --exclude='*.o' --exclude=t2-fp --exclude=t2-fpd --exclude=t2-fprintd \
-		--exclude=t2-fpctl --exclude='*.tar.gz' --exclude=__pycache__ --owner=0 --group=0 \
+	tar -C .. --exclude=.git --exclude='*.o' --exclude='$(notdir $(CURDIR))/t2-fp' \
+		--exclude='$(notdir $(CURDIR))/t2-fpd' --exclude='$(notdir $(CURDIR))/t2-fprintd' \
+		--exclude='$(notdir $(CURDIR))/t2-fpctl' --exclude='*.tar.gz' --exclude=__pycache__ --owner=0 --group=0 \
 		--mtime=@0 --sort=name -czf aports/titan2-fingerprint/titan2-fingerprint.tar.gz \
 		--transform 's,^$(notdir $(CURDIR)),titan2-fingerprint,' $(notdir $(CURDIR))
 
