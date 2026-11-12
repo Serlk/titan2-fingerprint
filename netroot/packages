@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+#
+# Packages for an image built by titan2-tools' scripts/netroot-serve.sh with this
+# repository enabled (from the local apk repository: aports/titan2-fingerprint,
+# titan2-tools' tools/aports/titan2-vendor-runtime, bionic_translation with the
+# vendor-profile patches). The vendor root is built on the phone (t2-vendor-setup);
+# t2-teed is not enabled by default.
+titan2-fingerprint titan2-vendor-runtime bionic_translation

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+# Titan 2 fingerprint stack: TEE client device and the sensor control device.
+# teed (root, chroot) uses tkcore_admin; the HAL in t2-fp uses tkcore_client and focaltech_fp.
+KERNEL=="tkcore_admin", MODE="0600"
+KERNEL=="tkcore_client", GROUP="input", MODE="0660"
+KERNEL=="tkcore_fp", GROUP="input", MODE="0660"
+KERNEL=="focaltech_fp", GROUP="input", MODE="0660"
+# The panel state for the HAL (/sys/class/misc/focaltech_fp/screen, write-only for root by default):
+# the HAL user (t2-fp, later the desktop's screen daemon) reports screen on/off here.
+SUBSYSTEM=="misc", KERNEL=="focaltech_fp", ACTION=="add", RUN+="/bin/sh -c 'chgrp input /sys%p/screen && chmod 0220 /sys%p/screen'"

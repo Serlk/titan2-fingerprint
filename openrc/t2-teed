@@ -1,0 +1,116 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+#
+# TrustKernel TEE supplicant: the vendor teed (bionic, from the factory firmware) in a chroot of the vendor
+# root built by t2-vendor-setup. It serves the TEE's RPCs (secure file system in
+# /data/vendor/t6/fs, trusted applications from /vendor/app/t6, the TEE log) and
+# must run before any TEE client (t2-fp, keymint, ...). Kernel side: tkcore +
+# tkcore_drv (drivers/tee/tkcore over Arm FF-A).
+description="TrustKernel TEE supplicant (vendor teed in a bionic chroot)"
+
+: "${T2_VENDOR_ROOT:=/var/lib/titan2-vendor}"
+: "${T2_PROTECT_MODE:=ro}"
+: "${T2_TEED_ARGS:=--tzdev /dev/tkcore_admin --datapath /data/vendor/t6/fs --sptapath /data/vendor/t6/app --systapath /vendor/app/t6 --rpmbdev /dev/rpmb0 --prot /mnt/vendor/persist/t6 --prot /mnt/vendor/protect_f/tee --prebuilt /vendor/app/t6/data --logpath /data/vendor/t6/tkcore.log --proprefix vendor.trustkernel}"
+
+# chroot(8) instead of start-stop-daemon's --chroot: with the latter the pid file
+# and the output files are opened inside the chroot. teed executes with the
+# bionic linker of the chroot (/system/bin/linker64) and drops to uid 1000 itself.
+command=/usr/sbin/chroot
+command_args="$T2_VENDOR_ROOT /vendor/bin/teed $T2_TEED_ARGS"
+command_background=yes
+pidfile=/run/t2-teed.pid
+start_stop_daemon_args="--env LD_LIBRARY_PATH=/vendor/lib64:/system/lib64 --stdout /var/log/t2-teed.log --stderr /var/log/t2-teed.log"
+
+depend() {
+	need localmount
+	after modules
+}
+
+start_pre() {
+	[ -x "$T2_VENDOR_ROOT/vendor/bin/teed" ] || {
+		eerror "$T2_VENDOR_ROOT has no vendor/bin/teed (run t2-vendor-setup)"
+		return 1
+	}
+	modprobe tkcore 2>/dev/null
+	modprobe tkcore_drv 2>/dev/null
+	local i=0
+	while [ ! -c /dev/tkcore_admin ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+	[ -c /dev/tkcore_admin ] || { eerror "no /dev/tkcore_admin: tkcore_drv did not bind to the TEE (dmesg | grep tkcore)"; return 1; }
+	for d in dev proc sys data/vendor/t6/fs data/vendor/t6/app mnt/vendor/persist/t6 mnt/vendor/protect_f; do
+		mkdir -p "$T2_VENDOR_ROOT/$d"
+	done
+	# The HAL clients (t2-fp, t2-fpd) run as uid 1000: their gatekeeper handles
+	# and HAL data live in the host's Android-style /data tree, which a root
+	# shell may have created root 0700 (2026-11-11: "no password handle").
+	checkpath -d -o 1000:1000 -m 0700 /data/system /data/system/gatekeeper \
+		/data/vendor/focaltech /data/vendor/focaltech/dump
+	chown -R 1000:1000 /data/system/gatekeeper
+	# The TEE's protected store (gatekeeper state, LICENSE, keybox) is the phone's
+	# own protect1 partition. T2_PROTECT_MODE=ro (default, production): mounted
+	# read-only (noload: the journal is not replayed, the UFS partitions are
+	# read-only locked on mainline). T2_PROTECT_MODE=copy (tests): a writable copy
+	# of its /tee under the vendor root, made once from that read-only mount; it
+	# stays on this phone (device secrets) and can drift from the state of the factory firmware.
+	# The TEE kernel loads the per-device certificate ("LICENSE" object) through
+	# teed at its first connection of the boot and keeps the result (VERIFY_STATE):
+	# a teed started without the store leaves the TEE "un-verified" until the next
+	# reboot, so teed does not start without the LICENSE object in place.
+	local pf="$T2_VENDOR_ROOT/mnt/vendor/protect_f"
+	local lic="$pf/tee/A08BD84D114C6956DDC32624BF84A4E0/4C4943454E5345/meta.0"
+	if [ "$T2_PROTECT_MODE" = copy ]; then
+		mountpoint -q "$pf" && umount "$pf"
+		if [ ! -e "$lic" ]; then
+			rm -rf "$pf/tee"
+			mkdir -p /run/t2-protect1
+			if mount -o ro,noload /dev/disk/by-partlabel/protect1 /run/t2-protect1; then
+				cp -a /run/t2-protect1/tee "$pf/tee"
+				umount /run/t2-protect1
+				chown -R 1000:1000 "$pf/tee"
+				einfo "TEE store: writable copy of protect1:/tee made"
+			fi
+		fi
+	else
+		rm -rf "$pf/tee"
+		mountpoint -q "$pf" ||
+			mount -o ro,noload /dev/disk/by-partlabel/protect1 "$pf"
+	fi
+	[ -e "$lic" ] || {
+		eerror "no TEE certificate at $lic (protect1 not mounted/copied): not starting teed"
+		return 1
+	}
+	mountpoint -q "$T2_VENDOR_ROOT/dev" || mount --bind /dev "$T2_VENDOR_ROOT/dev"
+	# property service (t2-propd, the vendor root's t2-props): teed waits for
+	# vendor.trustkernel.fs.state and writes the TEE log only after log.state is set;
+	# shared with the vendor container (same pid file), started here if missing
+	if ! [ -f /run/t2-vendor-propd.pid ] || ! kill -0 "$(cat /run/t2-vendor-propd.pid)" 2>/dev/null; then
+		mkdir -p /var/log/t2-vendor /dev/socket
+		start-stop-daemon --start --background --make-pidfile --pidfile /run/t2-vendor-propd.pid \
+			--stdout /var/log/t2-vendor/propd.log --stderr /var/log/t2-vendor/propd.log \
+			--exec /usr/bin/t2-propd -- -D -f "$T2_VENDOR_ROOT/t2-props"
+		sleep 0.3
+	fi
+	if ! [ -f /run/t2-vendor-logd.pid ] || ! kill -0 "$(cat /run/t2-vendor-logd.pid)" 2>/dev/null; then
+		start-stop-daemon --start --background --make-pidfile --pidfile /run/t2-vendor-logd.pid \
+			--exec /usr/bin/t2-logd -- -s /dev/socket/logdw -o /var/log/t2-vendor/logcat.log
+	fi
+	mountpoint -q "$T2_VENDOR_ROOT/proc" || mount -t proc proc "$T2_VENDOR_ROOT/proc"
+	mountpoint -q "$T2_VENDOR_ROOT/sys" || mount --bind /sys "$T2_VENDOR_ROOT/sys"
+	# teed drops to uid 1000 (Android "system") right after start: the TEE
+	# admin device and its stores must belong to that uid
+	chown 1000:1000 /dev/tkcore_admin
+	# factory ueventd: tkcore_client and tkcore_fp 0660 root:system — teed's userinit
+	# (the TEE's certificate/license step) opens tkcore_client as gid 1000
+	chgrp 1000 /dev/tkcore_client /dev/tkcore_fp
+	chown -R 1000:1000 "$T2_VENDOR_ROOT/data" "$T2_VENDOR_ROOT/mnt"
+	# the HAL (t2-fp) is not chrooted: its template store is the real /data path
+	mkdir -p /data/vendor_de/0/fpdata /data/vendor/focaltech/dump
+	return 0
+}
+
+stop_post() {
+	for d in sys proc dev mnt/vendor/protect_f; do
+		mountpoint -q "$T2_VENDOR_ROOT/$d" && umount "$T2_VENDOR_ROOT/$d"
+	done
+	return 0
+}

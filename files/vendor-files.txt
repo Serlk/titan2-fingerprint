@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+#
+# Files of the Titan 2 factory firmware (V01.00.14, vendor Android 14) that the
+# fingerprint stack needs; copied by t2-vendor-setup (titan2-vendor-runtime) from the
+# phone's own partitions into /var/lib/titan2-vendor. Installed as
+# /usr/share/titan2-vendor-runtime/files.d/fingerprint.txt. Names only: no file of
+# the firmware is in this repository or in the package.
+#   <source path below the extracted system_a / vendor_a>  <path below the vendor root>
+# bionic runtime for the teed chroot (bootstrap copies: the apex ones are symlinks)
+system/bin/bootstrap/linker64			system/bin/linker64
+system/lib64/bootstrap/libc.so			system/lib64/libc.so
+system/lib64/bootstrap/libdl.so			system/lib64/libdl.so
+system/lib64/bootstrap/libdl_android.so		system/lib64/libdl_android.so
+system/lib64/bootstrap/libm.so			system/lib64/libm.so
+# framework libraries the HAL and teed link (closure of DT_NEEDED)
+system/lib64/liblog.so				system/lib64/liblog.so
+system/lib64/libc++.so				system/lib64/libc++.so
+system/lib64/libbase.so				system/lib64/libbase.so
+system/lib64/libutils.so			system/lib64/libutils.so
+system/lib64/libcutils.so			system/lib64/libcutils.so
+system/lib64/libbinder.so			system/lib64/libbinder.so
+system/lib64/libz.so				system/lib64/libz.so
+system/lib64/libcrypto.so			system/lib64/libcrypto.so
+system/lib64/libprocessgroup.so			system/lib64/libprocessgroup.so
+system/lib64/libcgrouprc.so			system/lib64/libcgrouprc.so
+system/lib64/libapexsupport.so			system/lib64/libapexsupport.so
+system/lib64/libvndksupport.so			system/lib64/libvndksupport.so
+# TEE client library, supplicant and the trusted applications it serves
+vendor/lib64/libteec.so				vendor/lib64/libteec.so
+vendor/bin/teed					vendor/bin/teed
+vendor/app/t6/					vendor/app/t6/
+# the fingerprint HAL module (legacy fingerprint_device_t API, loaded by t2-fp)
+vendor/lib64/hw/fingerprint.focaltech.default.so	vendor/lib64/hw/fingerprint.focaltech.default.so
+# the gatekeeper HAL module (legacy gatekeeper_device_t, loaded by t2-fp for the
+# PIN handle and the signed hw_auth_token_t of a trusted enrollment) and the
+# framework library it links (in system only, in the factory firmware)
+vendor/lib64/hw/gatekeeper.trustkernel.so	vendor/lib64/hw/gatekeeper.trustkernel.so
+system/lib64/libgatekeeper.so			system/lib64/libgatekeeper.so
+# runtime directories of teed (as the factory init script creates them) and of the HAL
+@dir	data/vendor/t6/fs
+@dir	data/vendor/t6/app
+@dir	data/vendor/focaltech/dump
+@dir	data/vendor_de/0/fpdata
+@dir	mnt/vendor/persist/t6
+@dir	mnt/vendor/protect_f/tee
+@dir	vendor/focaltech

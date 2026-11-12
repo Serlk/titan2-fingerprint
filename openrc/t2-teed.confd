@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+# t2-teed: TrustKernel TEE supplicant (see /etc/init.d/t2-teed)
+# vendor root assembled by t2-vendor-setup
+#T2_VENDOR_ROOT=/var/lib/titan2-vendor
+# teed arguments (the line of the factory trustkernel.rc)
+#T2_TEED_ARGS="--tzdev /dev/tkcore_admin ..."
+# TEE protected store (protect1 partition): ro = mounted read-only (production),
+# copy = writable copy of its /tee under the vendor root (tests; stays on the phone)
+#T2_PROTECT_MODE=ro

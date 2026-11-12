@@ -1,0 +1,43 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+#
+# t2-fpd: the persistent fingerprint HAL daemon. Loads the vendor FocalTech and
+# gatekeeper HALs through bionic_translation, as uid 1000 with comm
+# "android.hardwar" (the TEE's client identity), and serves t2-fprintd over
+# /run/t2-fpd/hal.sock. supervise-daemon restarts it when it exits — it does so
+# on purpose (code 75) when the HAL is lost, because a HAL can never be unloaded.
+description="Titan 2 fingerprint HAL daemon"
+
+: "${T2_VENDOR_ROOT:=/var/lib/titan2-vendor}"
+: "${T2_FPD_USER:=1000}"
+: "${T2_FPD_GROUP:=1000}"
+: "${T2_FPD_GROUPS:=input}"
+: "${T2_FPD_ARGS:=}"
+
+supervisor=supervise-daemon
+command=/usr/bin/t2-fpd
+command_args="-r $T2_VENDOR_ROOT -u $T2_FPD_USER -g $T2_FPD_GROUP -x $T2_FPD_GROUPS $T2_FPD_ARGS"
+respawn_delay=3
+respawn_max=10
+respawn_period=300
+output_log=/var/log/t2-fpd.log
+error_log=/var/log/t2-fpd.log
+
+depend() {
+	need t2-teed localmount
+	after t2-powerd udev
+}
+
+start_pre() {
+	# t2-fpd starts as root and drops privileges itself; prepare what uid 1000 writes
+	checkpath -d -o "$T2_FPD_USER:$T2_FPD_GROUP" -m 0700 /run/t2-fpd
+	checkpath -f -o "$T2_FPD_USER:$T2_FPD_GROUP" -m 0640 /var/log/t2-fpd.log
+	for d in /data/vendor_de /data/vendor/focaltech /data/vendor/focaltech/dump /data/system/gatekeeper; do
+		checkpath -d -o "$T2_FPD_USER:$T2_FPD_GROUP" -m 0700 "$d"
+	done
+	case " $T2_FPD_ARGS " in *" -F "*) return 0 ;; esac
+	[ -c /dev/tkcore_client ] || { eerror "no /dev/tkcore_client (t2-teed / tkcore not up)"; return 1; }
+	[ -c /dev/focaltech_fp ] || modprobe focaltech_fp 2>/dev/null
+	return 0
+}

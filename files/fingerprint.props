@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+#
+# Properties of the fingerprint stack, merged into <vendor root>/t2-props by
+# t2-vendor-setup (/usr/share/titan2-vendor-runtime/props.d/fingerprint.props).
+persist.vendor.debug.fp.support=1
+# teed: set by init before teed's secure FS starts in the factory firmware;
+# mode 1 = unencrypted /data
+vendor.trustkernel.fs.mode=1
+vendor.trustkernel.fs.state=ready

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+# t2-fpd: fingerprint HAL daemon (see /etc/init.d/t2-fpd, t2-fpd.c header)
+#T2_VENDOR_ROOT=/var/lib/titan2-vendor
+# identity the TEE expects (uid 1000 = "system" on Android); supplementary
+# groups: input for /dev/focaltech_fp and the sysfs "screen" attribute
+#T2_FPD_USER=1000
+#T2_FPD_GROUP=1000
+#T2_FPD_GROUPS=input
+# extra arguments, e.g. "-F" (simulated HAL, tests), "-P ''" (no t2-powerd:
+# screen assumed on), "-T 600" (longest enrollment unlock, seconds)
+#T2_FPD_ARGS=

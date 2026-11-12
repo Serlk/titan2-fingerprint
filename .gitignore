@@ -1,0 +1,14 @@
+*.o
+*.ko
+*.mod*
+.*.cmd
+Module.symvers
+modules.order
+/t2-fp
+/t2-fpd
+/t2-fprintd
+/t2-fpctl
+/aports/*/*.tar.gz
+__pycache__/
+*.pyc
+/vm/tkcore/

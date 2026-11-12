@@ -1,0 +1,31 @@
+PAM with t2-fprintd (Titan 2). pam_fprintd.so comes from the Alpine package
+"fprintd-pam" (it only needs dbus + libbasu; do NOT install the full "fprintd"
+package's daemon — t2-fprintd owns net.reactivated.Fprint; fprintd's D-Bus
+activation file would start the libfprint daemon whenever t2-fprintd is down).
+
+Options of pam_fprintd: max-tries=N (default 3), timeout=SECONDS (default 30),
+debug. The sensor needs the panel on (t2-fpd reports the panel state from
+t2-powerd), so a locked phone first wakes the screen, then takes the finger.
+
+/etc/pam.d/sudo (finger first, password as fallback):
+
+    auth       sufficient   pam_fprintd.so max-tries=3 timeout=15
+    auth       include      base-auth
+    account    include      base-account
+
+/etc/pam.d/swaylock or /etc/pam.d/gtklock (screen lockers run as the user:
+t2-fprintd lets every user verify their own fingers):
+
+    auth       sufficient   pam_fprintd.so timeout=30
+    auth       include      login
+
+/etc/pam.d/login (console/greeter; skipped for remote sessions by pam_fprintd):
+
+    auth       sufficient   pam_fprintd.so
+    auth       include      base-auth
+    account    include      base-account
+    password   include      base-password
+    session    include      base-session
+
+Note for lockers: swaylock calls PAM only after Enter is pressed (an empty
+Enter, then the finger); check each locker's own behaviour before relying on it.

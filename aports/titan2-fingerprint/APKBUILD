@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+# Maintainer: serlk <22211586+Serlk@users.noreply.github.com>
+#
+# Titan 2 fingerprint reader on mainline: the FocalTech HAL of the phone's own firmware
+# loaded through bionic_translation (t2-fp, t2-fpd, t2-fprintd), and the TrustKernel
+# supplicant service (t2-teed). Contains no vendor files. Source: this repository
+# (`make dist`, then `abuild checksum`).
+pkgname=titan2-fingerprint
+pkgver=0.3
+pkgrel=0
+pkgdesc="Unihertz Titan 2 fingerprint: FocalTech HAL in-process, TEE supplicant, fprintd-compatible D-Bus service"
+url="https://github.com/Serlk/titan2-fingerprint"
+arch="aarch64"
+license="GPL-2.0-or-later"
+depends="titan2-vendor-runtime bionic_translation openrc dbus"
+makedepends="titan2-vendor-runtime-dev bionic_translation-dev dbus-dev"
+options="!check"
+source="titan2-fingerprint.tar.gz"
+builddir="$srcdir/titan2-fingerprint"
+
+build() {
+	make VENDOR_RUNTIME=/usr/share/titan2-vendor-runtime/src
+}
+
+package() {
+	make VENDOR_RUNTIME=/usr/share/titan2-vendor-runtime/src DESTDIR="$pkgdir" PREFIX=/usr install
+}
+
+sha512sums="
+"

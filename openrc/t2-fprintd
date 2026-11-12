@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+#
+# t2-fprintd: fprintd-compatible D-Bus service (net.reactivated.Fprint) in front
+# of t2-fpd, for pam_fprintd, fprintd clients and settings UIs. Root: owns the bus
+# name, checks callers, keeps the finger map /var/lib/t2-fpd/fingers.
+description="fprintd-compatible fingerprint D-Bus service (Titan 2)"
+
+supervisor=supervise-daemon
+command=/usr/bin/t2-fprintd
+command_args="-c /etc/t2-fpd.conf"
+respawn_delay=2
+respawn_max=10
+respawn_period=300
+output_log=/var/log/t2-fprintd.log
+error_log=/var/log/t2-fprintd.log
+
+depend() {
+	need dbus
+	want t2-fpd
+	after t2-fpd
+}
+
+start_pre() {
+	checkpath -d -o root:root -m 0755 /var/lib/t2-fpd
+}

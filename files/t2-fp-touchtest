@@ -1,0 +1,319 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+#
+# t2-fp-touchtest: one-shot, self-documenting retest of the Titan 2 fingerprint
+# touch interrupt. Runs on the phone as root:
+#
+#   T2_PIN=1234 t2-fp-touchtest [-o DIR] [-q SEC] [-w SEC] [-p MS] [-t N] [-s] [-y]
+#     -o DIR  output directory (default /root/fp-touchtest-YYYYmmdd-HHMMSS)
+#     -q SEC  "do NOT touch" baseline window (default 10)
+#     -w SEC  "TOUCH NOW" window (default 40)
+#     -p MS   INT line sampler period (default 5)
+#     -t N    reload focaltech_fp with irq_trigger=N first (1 rising = default,
+#             3 both edges, 4 level high, 8 level low); stays until reboot/reload
+#     -s      also strace the HAL process (futex/poll/ioctl/read/write of all its
+#             threads, apk add strace) from the baseline to the end of the touch
+#             window -> strace.txt
+#     -y      do not wait for Enter before the windows start
+#
+# What it does:
+#   1. checks tkcore/focaltech_fp/teed, stops t2-fpd (it would hold the HAL),
+#   2. trace_ioctl=1, starts the INT sampler (line_poll), dmesg marker,
+#   3. runs the HAL enrollment as uid 1000 with comm "android.hardwar" (the
+#      TEE client identity) and waits for "enroll = 0",
+#   4. baseline window: prompts DO NOT TOUCH, samples status every second,
+#   5. touch window: prompts TOUCH THE SENSOR NOW with a countdown, samples,
+#   6. collects dmesg, HAL log (raw .gz + filtered), status samples, pins and
+#      clocks, and writes summary.txt with a verdict (A touch works ... F the
+#      enrollment did not start; see the verdict lines at the end of this script).
+# Copy the output directory to the PC for analysis.
+set -u
+VERSION=2026-11-12b	# options: o q w p t s y
+
+QUIET=10 WIN=40 POLL=5 ASK=1 TRIG= STRACE=0
+OUT=/root/fp-touchtest-$(date +%Y%m%d-%H%M%S)
+while getopts o:q:w:p:t:syh opt; do
+	case $opt in
+	o) OUT=$OPTARG ;;
+	q) QUIET=$OPTARG ;;
+	w) WIN=$OPTARG ;;
+	p) POLL=$OPTARG ;;
+	t) TRIG=$OPTARG ;;
+	s) STRACE=1 ;;
+	y) ASK=0 ;;
+	*) sed -n '7,19p' "$0"; exit 2 ;;
+	esac
+done
+PIN=${T2_PIN:-}
+# T2_TT_* overrides exist only for the PC dry run (vm/touchtest-dry.sh)
+SYS=${T2_TT_SYS:-/sys/class/misc/focaltech_fp}
+PAR=${T2_TT_PAR:-/sys/module/focaltech_fp/parameters}
+DEV=${T2_TT_DEV:-/dev/focaltech_fp}
+GKKEY=${T2_TT_GKKEY:-/data/system/gatekeeper/0.key}
+T2FP=${T2_TT_T2FP:-/usr/bin/t2-fp}
+ROOT=${T2_VENDOR_ROOT:-/var/lib/titan2-vendor}
+HALCOMM=android.hardware.focaltech.fingerprint-service.example
+HALBIN=${T2_TT_HALDIR:-/usr/local/bin}/$HALCOMM
+FPUID=1000
+
+die() { echo "t2-fp-touchtest: $*" >&2; exit 1; }
+say() { echo "== $*"; echo "$(date +%T) $*" >>"$OUT/steps.log"; }
+kmsg() { echo "t2-fp-touchtest: $*" 2>/dev/null >/dev/kmsg || :; }
+st() { cat "$SYS/status" 2>/dev/null; }
+# field VALUE from status: "irq_count 7 last_ms ..." -> field irq_count
+field() { st | tr ' ' '\n' | awk -v k="$1" 'p { print; exit } $0 == k { p = 1 }'; }
+banner() {
+	printf '\n\033[1;7m%s\033[0m\n' "########################################################"
+	printf '\033[1;7m##  %-50s##\033[0m\n' "$1"
+	printf '\033[1;7m%s\033[0m\n\n' "########################################################"
+}
+
+[ "$(id -u)" = 0 ] || die "run as root"
+[ -n "$PIN" ] || die "set T2_PIN (the gatekeeper PIN from 't2-fp pin set')"
+mkdir -p "$OUT" || die "cannot create $OUT"
+: >"$OUT/steps.log"
+
+# --- 1. preconditions -------------------------------------------------------
+say "t2-fp-touchtest $VERSION ($0), kernel $(uname -r), output $OUT"
+# an older copy earlier in PATH (e.g. /usr/local/sbin from a manual scp) shadows the packaged one
+for c in $(command -v -a t2-fp-touchtest 2>/dev/null || which -a t2-fp-touchtest 2>/dev/null); do
+	[ "$c" -ef "$0" ] || cmp -s "$c" "$0" || say "WARNING: another t2-fp-touchtest in PATH: $c (remove it)"
+done
+for m in tkcore tkcore_drv focaltech_fp; do
+	grep -q "^$m " /proc/modules || modprobe "$m" 2>>"$OUT/steps.log" || :
+done
+if [ -n "$TRIG" ] && [ "$(cat "$PAR/irq_trigger" 2>/dev/null)" != "$TRIG" ]; then
+	say "reloading focaltech_fp with irq_trigger=$TRIG (stays until the next reload/reboot)"
+	rmmod focaltech_fp && modprobe focaltech_fp irq_trigger="$TRIG" || die "reload with irq_trigger=$TRIG failed"
+	i=0; while [ ! -c "$DEV" ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+fi
+[ -c "$DEV" ] || die "no $DEV (focaltech_fp not bound: dmesg | grep focaltech)"
+[ -r "$SYS/status" ] || die "no $SYS/status: old focaltech_fp (need build >= 58)"
+[ -w "$SYS/line_poll" ] || die "no $SYS/line_poll: old focaltech_fp (need build >= 58)"
+if rc-service t2-fpd status >/dev/null 2>&1; then
+	say "stopping t2-fpd (holds the HAL); restarted at the end"
+	rc-service t2-fprintd stop >/dev/null 2>&1
+	rc-service t2-fpd stop >/dev/null 2>&1
+	RESTART_FPD=1
+else
+	RESTART_FPD=0
+fi
+rc-service t2-teed status >/dev/null 2>&1 || rc-service t2-teed start >>"$OUT/steps.log" 2>&1 ||
+	die "t2-teed does not start (see $OUT/steps.log, /var/log/t2-teed.log)"
+pgrep -f "$HALCOMM|/usr/bin/t2-fp( |$)" >/dev/null && die "another HAL client is running (pid $(pgrep -f "$HALCOMM|/usr/bin/t2-fp( |$)" | tr '\n' ' ')): stop it first"
+
+# the HAL must run as uid 1000 with comm "android.hardwar": a copy (not a
+# symlink: t2-fp re-execs /proc/self/exe) of t2-fp under the vendor service name
+if [ ! -x "$HALBIN" ] || ! cmp -s "$HALBIN" "$T2FP"; then
+	install -Dm755 "$T2FP" "$HALBIN" || die "cannot install $HALBIN"
+fi
+FPUSER=$(awk -F: -v u=$FPUID '$3 == u { print $1; exit }' /etc/passwd)
+[ -n "$FPUSER" ] || die "no user with uid $FPUID"
+[ -f "$GKKEY" ] || die "no gatekeeper handle: run '$HALBIN pin set PIN' as $FPUSER first"
+# the handle and the HAL data must be reachable for uid 1000 (11.11: /data/system was root 0700)
+GKDIR=$(dirname "$GKKEY")
+if ! su -s /bin/sh "$FPUSER" -c "test -r '$GKKEY' && test -w '$GKDIR'" 2>/dev/null; then
+	say "fixing ownership: $(dirname "$GKDIR") $GKDIR -> $FPUSER"
+	chown "$FPUID" "$(dirname "$GKDIR")" && chown -R "$FPUID" "$GKDIR" || die "cannot chown $GKDIR"
+	su -s /bin/sh "$FPUSER" -c "test -r '$GKKEY'" || die "$FPUSER still cannot read $GKKEY"
+fi
+for d in ${T2_TT_DATA:-}/data/vendor/focaltech ${T2_TT_DATA:-}/data/vendor/focaltech/dump ${T2_TT_DATA:-}/data/vendor_de/0/fpdata; do
+	[ -d "$d" ] || mkdir -p "$d"
+	[ "$(stat -c %u "$d")" = "$FPUID" ] || { chown "$FPUID" "$d"; say "chown $FPUID $d"; }
+done
+
+{
+	echo "## modules"; grep -E '^(tkcore|tkcore_drv|focaltech_fp) ' /proc/modules
+	echo "## parameters"; for p in "$PAR"/*; do echo "$(basename "$p")=$(cat "$p")"; done
+	echo "## pins 1 18 60-63"
+	cat /sys/kernel/debug/pinctrl/*/pins 2>/dev/null | grep -E '^pin (1|18|60|61|62|63) '
+	cat /sys/kernel/debug/pinctrl/*/pinconf-pins 2>/dev/null | grep -E '^pin (1|18|60|61|62|63) '
+	echo "## clocks"
+	for c in spi1_sel univpll_d6_d2; do
+		d=/sys/kernel/debug/clk/$c
+		[ -d "$d" ] && echo "$c rate $(cat $d/clk_rate) parent $(cat $d/clk_parent 2>/dev/null) enable $(cat $d/clk_enable_count)"
+	done
+	echo "## regulator mt6369_vfp"
+	for r in /sys/class/regulator/regulator.*; do
+		[ "$(cat "$r/name" 2>/dev/null)" = mt6369_vfp ] &&
+			echo "$(cat "$r/microvolts" 2>/dev/null) uV state $(cat "$r/state" 2>/dev/null) users $(cat "$r/num_users" 2>/dev/null)"
+	done
+	echo "## /proc/interrupts"; grep -i focaltech /proc/interrupts
+	echo "## status before"; st
+} >"$OUT/env.txt" 2>&1
+
+# --- 2. debug knobs ---------------------------------------------------------
+echo 1 >"$PAR/trace_ioctl"
+echo "$POLL" >"$SYS/line_poll"
+kmsg "start (quiet ${QUIET}s, touch ${WIN}s, line_poll ${POLL}ms)"
+DMESG0=$(dmesg | wc -l)
+
+# --- 3. enrollment ----------------------------------------------------------
+# The HAL's own timeout ends the enrollment 5 s after the touch window, so it
+# closes cleanly (cancel, post_enroll, FREE_DRIVER); a kill is only the fallback.
+if [ $ASK = 1 ] && [ -t 0 ]; then
+	printf '\nHold the phone, finger AWAY from the sensor, watch this screen.\n'
+	printf 'Press Enter to start (first %ss: do not touch, then %ss: touch)... ' "$QUIET" "$WIN"
+	read -r _
+fi
+TOTAL=$((QUIET + WIN + 5))
+say "starting enrollment as $FPUSER (timeout ${TOTAL}s)"
+su -s /bin/sh "$FPUSER" -c "cd /; T2_PIN='$PIN' exec '$HALBIN' -t $TOTAL enroll" \
+	>"$OUT/hal-raw.txt" 2>&1 &
+HALPID=$!
+i=0
+until grep -q "enroll = " "$OUT/hal-raw.txt" 2>/dev/null; do
+	sleep 1; i=$((i + 1))
+	kill -0 $HALPID 2>/dev/null || break
+	[ $i -lt 60 ] || break
+done
+if ! grep -q "enroll = 0" "$OUT/hal-raw.txt"; then
+	say "enrollment did not start: $(grep -a -E 'enroll = |error|rc=' "$OUT/hal-raw.txt" | grep -v '^[0-9]\{10,\}' | tail -3)"
+	ENROLL_STARTED=0
+else
+	ENROLL_STARTED=1
+	HALP=$(pgrep -f "$HALBIN" | head -1)
+	say "enrollment running (su pid $HALPID, HAL pid ${HALP:-?})"
+fi
+
+# per-thread state of the HAL process: tid, comm, state, kernel wait channel,
+# current syscall (number + first args: a futex/poll address shows what it waits on)
+threads() {	# threads TAG
+	[ -n "${HALP:-}" ] && [ -d /proc/$HALP ] || return 0
+	{
+		echo "## $(date +%T.%N | cut -c1-12) $1 irq_count $(field irq_count)"
+		for t in /proc/$HALP/task/*; do
+			printf '%s %-16s %s wchan=%s syscall=%s\n' "${t##*/}" "$(cat $t/comm 2>/dev/null)" \
+				"$(awk '{ print $3 }' $t/stat 2>/dev/null)" "$(cat $t/wchan 2>/dev/null)" \
+				"$(cat $t/syscall 2>/dev/null | cut -d' ' -f1-3)"
+		done
+	} >>"$OUT/threads.txt"
+}
+
+sample() {	# sample PHASE SECONDS
+	n=0
+	while [ $n -lt "$2" ]; do
+		echo "$(date +%T) $1 $(st | tr '\n' ' ')" >>"$OUT/status-samples.txt"
+		if [ "$1" = touch ]; then
+			printf '\r\033[1m  TOUCH / lift / touch ... %3ds left   irq %s  rises %s  \033[0m' \
+				$(($2 - n)) "$(field irq_count)" "$(field line_rises)"
+		else
+			printf '\r  do NOT touch ... %3ds left   irq %s  rises %s   ' \
+				$(($2 - n)) "$(field irq_count)" "$(field line_rises)"
+		fi
+		sleep 1; n=$((n + 1))
+		if [ "$1" = touch ]; then
+			c=$(field irq_count)
+			# right after an IRQ, again 2 s later, and every 10 s
+			if [ "$c" != "${LASTC:-}" ]; then threads "touch +${n}s (new IRQ)"; AFTER=$((n + 2)); fi
+			[ "$n" = "${AFTER:-x}" ] && threads "touch +${n}s (2 s after IRQ)"
+			[ $((n % 10)) = 0 ] && threads "touch +${n}s"
+			LASTC=$c
+		fi
+	done
+	echo
+}
+
+if [ $ENROLL_STARTED = 1 ]; then
+	# --- 4. baseline: no touch ---
+	echo 0 >"$SYS/line_poll"; echo "$POLL" >"$SYS/line_poll"	# zero the counters
+	IRQ_Q0=$(field irq_count)
+	threads "before baseline"
+	if [ $STRACE = 1 ] && [ -n "${HALP:-}" ]; then
+		if command -v strace >/dev/null; then
+			strace -f -tt -T -e trace=futex,ppoll,poll,pselect6,epoll_pwait,ioctl,read,write,eventfd2 \
+				-p "$HALP" -o "$OUT/strace.txt" 2>>"$OUT/steps.log" &
+			STRACEPID=$!
+			sleep 1
+		else
+			say "no strace (apk add strace): -s ignored"
+		fi
+	fi
+	banner "DO NOT TOUCH THE SENSOR (${QUIET} s baseline)"
+	kmsg "QUIET window start irq $IRQ_Q0"
+	sample quiet "$QUIET"
+	IRQ_Q1=$(field irq_count); RISE_Q=$(field line_rises); HIGH_Q=$(field line_high)
+	kmsg "QUIET window end irq $IRQ_Q1 rises $RISE_Q"
+	# --- 5. touch window ---
+	echo 0 >"$SYS/line_poll"; echo "$POLL" >"$SYS/line_poll"
+	banner "TOUCH THE SENSOR NOW: press 1 s, lift, repeat (${WIN} s)"
+	for b in 1 2 3; do printf '\a'; sleep 0.2; done
+	kmsg "TOUCH window start irq $IRQ_Q1"
+	sample touch "$WIN"
+	IRQ_T1=$(field irq_count); RISE_T=$(field line_rises); HIGH_T=$(field line_high)
+	kmsg "TOUCH window end irq $IRQ_T1 rises $RISE_T"
+	threads "end of touch window"
+	[ -n "${STRACEPID:-}" ] && kill "$STRACEPID" 2>/dev/null
+	banner "STOP TOUCHING. Collecting logs."
+else
+	IRQ_Q0=$(field irq_count) IRQ_Q1=$IRQ_Q0 IRQ_T1=$IRQ_Q0 RISE_Q=- RISE_T=- HIGH_Q=- HIGH_T=-
+fi
+
+# --- 6. collect --------------------------------------------------------------
+i=0; while kill -0 $HALPID 2>/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+if kill -0 $HALPID 2>/dev/null; then
+	say "HAL did not exit after its timeout: killing it"
+	pkill -TERM -f "$HALBIN" 2>/dev/null; sleep 2; pkill -KILL -f "$HALBIN" 2>/dev/null
+fi
+wait $HALPID 2>/dev/null
+st >"$OUT/status-after.txt"
+cat "$SYS/irq_log" >"$OUT/irq-log.txt" 2>/dev/null
+echo 0 >"$SYS/line_poll"
+echo 0 >"$PAR/trace_ioctl"
+dmesg | tail -n +$((DMESG0 + 1)) >"$OUT/dmesg.txt"
+dmesg >"$OUT/dmesg-full.txt"
+# the linker debug noise of bionic_translation: lines starting with a thread id
+grep -a -v -E '^[0-9]{10,}: |^ *[0-9]+ (si|name|mapped|fingerprint|lib)' "$OUT/hal-raw.txt" >"$OUT/hal.txt"
+gzip -f "$OUT/hal-raw.txt"
+[ $RESTART_FPD = 1 ] && { rc-service t2-fpd start >/dev/null 2>&1; rc-service t2-fprintd start >/dev/null 2>&1; }
+
+# --- verdict ----------------------------------------------------------------
+DAC=$(grep -a -c 'dac over flow' "$OUT/dmesg.txt" "$OUT/hal.txt" | awk -F: '{ s += $2 } END { print s + 0 }')
+DACL=$(grep -a -h 'usTempDAC' "$OUT/dmesg.txt" "$OUT/hal.txt" | sed 's/.*usTempDAC/usTempDAC/' | sort -u | head -3)
+TOUCHED=$(grep -a -c -E 'got finger touched|image ready|\[hal\] acquired|\[hal\] enrolling' "$OUT/dmesg.txt" "$OUT/hal.txt" | awk -F: '{ s += $2 } END { print s + 0 }')
+IOCTL_T=$(awk '/TOUCH window start/ { p = 1 } /TOUCH window end/ { p = 0 } p && /focaltech_fp.*ioctl/' "$OUT/dmesg.txt" | wc -l)
+TW() { awk '/TOUCH window start/ { p = 1 } /TOUCH window end/ { p = 0 } p' "$OUT/dmesg.txt"; }
+EV_SET=$(TW | grep -c 'GET_EVENT_INFO -> 0 events 0x[1-9a-f]')
+EV_ZERO=$(TW | grep -c 'GET_EVENT_INFO -> 0 events 0x0 ')
+POLLR=$(TW | grep -c 'poll -> ready')
+DQ=$((IRQ_Q1 - IRQ_Q0)) DT=$((IRQ_T1 - IRQ_Q1))
+if [ $ENROLL_STARTED = 0 ]; then
+	V="F: enrollment did not start - HAL/TEE problem, not the sensor (hal.txt, env.txt)"
+elif [ $DT -gt 0 ] && [ "$TOUCHED" -gt 0 ]; then
+	V="A: touch works (IRQ + HAL saw the finger): finish enrollment (t2-fp enroll), then t2-fp auth"
+elif [ $DT -gt 0 ]; then
+	if [ "$EV_SET" -gt 0 ]; then
+		V="B1: IRQ on touch, the HAL fetched the event bit ($EV_SET x) but started no TA work: rerun with -t 4 (level high) and -t 3; compare irq-log.txt"
+	else
+		V="B2: IRQ on touch but the HAL never got the event bit (GET_EVENT_INFO 0x0: $EV_ZERO, poll ready: $POLLR): driver event delivery - dmesg.txt"
+	fi
+elif [ "$RISE_T" != - ] && [ "$RISE_T" -gt 0 ]; then
+	V="C: INT line moved but no IRQ: EINT/trigger - rmmod focaltech_fp; modprobe focaltech_fp irq_trigger=3, rerun"
+elif [ "$DAC" -gt 0 ]; then
+	V="D: INT never moved and the TA calibration overflowed (dac over flow): sensor data path (SPI/power/calibration) - next: tee_spi_transfer probe"
+else
+	V="E: INT never moved, calibration OK: chip not armed for finger detect - compare the HAL/TA sequence with Android (screen event, detect mode)"
+fi
+[ "$DQ" -gt 0 ] && V="$V; NOTE: $DQ IRQ(s) in the no-touch baseline (noise or HAL activity)"
+{
+	echo "t2-fp-touchtest $(date '+%F %T')  kernel $(uname -r)"
+	echo "verdict: $V"
+	echo
+	echo "irq_trigger:            $(cat "$PAR/irq_trigger" 2>/dev/null)"
+	echo "enrollment started:     $ENROLL_STARTED"
+	echo "irq quiet window:       $DQ   (irq_count $IRQ_Q0 -> $IRQ_Q1)"
+	echo "irq touch window:       $DT   (irq_count $IRQ_Q1 -> $IRQ_T1)"
+	echo "INT rises quiet/touch:  $RISE_Q / $RISE_T   (line_high quiet $HIGH_Q, touch $HIGH_T)"
+	echo "ioctls in touch window: $IOCTL_T"
+	echo "GET_EVENT_INFO set/0:   $EV_SET / $EV_ZERO   (poll ready in touch window: $POLLR)"
+	echo "HAL/TA finger events:   $TOUCHED"
+	echo "dac over flow lines:    $DAC"
+	[ -n "$DACL" ] && echo "$DACL" | sed 's/^/    /'
+	echo "screen on reported:     $(grep -a -c 'screen on reported' "$OUT/hal.txt")"
+	echo "HAL errors:             $(grep -a -E '^\[hal\] error|^E/focaltech' "$OUT/hal.txt" | sort | uniq -c | head -5 | tr '\n' ';')"
+	echo
+	echo "files: env.txt irq-log.txt threads.txt strace.txt(-s) status-samples.txt status-after.txt dmesg.txt dmesg-full.txt hal.txt hal-raw.txt.gz steps.log"
+} >"$OUT/summary.txt"
+echo
+cat "$OUT/summary.txt"
