@@ -12,8 +12,12 @@ D-Bus service, so `fprintd-*` tools and `pam_fprintd` work.
 
 > **Status: work in progress, for developers.** On the phone the TEE client, the supplicant,
 > both HALs and the start of an enrollment work, and the sensor answers its initialisation
-> interrupts; finger touches do not yet raise an interrupt, so enrollment and matching are
-> not working yet (`t2-fp-touchtest` below collects what is needed). The D-Bus service, PAM
+> interrupts; a finger touch raises the interrupt and the HAL fetches the event, but the HAL
+> does not start a capture yet, so enrollment and matching are not working yet
+> (`t2-fp-touchtest` below collects what is needed).
+>
+> The setup below has been run on our phone step by step, but not yet end to end on a freshly
+> installed phone; please report what differs. The D-Bus service, PAM
 > path and screen-lock hook are tested on a PC against a simulated HAL.
 
 ## What is not here
