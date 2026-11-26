@@ -23,15 +23,29 @@ self.fp.stop()    # unlocked by PIN, lock surface gone, or panel-off
 - `on_match()` — called once per `start()` on a match; the locker unlocks exactly as after a
   correct PIN (end the ext-session-lock, etc.).
 - `on_status(code, text)` — `scanning`, `hint` (retry-scan, too short, not centered, lift),
-  `no-match`, `too-many` (after `max_tries`, default 5: show "use the PIN", scanning stops until
-  the next `start()`), `no-fingers` (nothing enrolled for this user: hide the fingerprint icon),
+  `no-match` ("not recognized, try again": scanning goes on), `lockout` (the sensor's timed
+  lockout after every 5 failed touches since the last match: show "try again in N s",
+  scanning starts again by itself when the time is up), `lockout-pin` (15 failed touches since
+  the last match: show "enter the PIN"; scanning stops until the next `start()`), `too-many`
+  (only with `max_tries` > 0; the default 0 leaves the limit to the sensor's lockout), `no-fingers` (nothing enrolled for this user: hide the fingerprint icon),
   `unavailable` (daemon down / HAL lost: retried every 3 s while started), `match`.
-- The sensor works only with the panel on (t2-fpd rejects a verify while `screen=0`), so tie
-  `start()`/`stop()` to the locker's panel-on/off (or idle) handling; `start()` and `stop()` are
-  idempotent, and a restarted daemon is picked up automatically.
+- After the user unlocked with the PIN, call `self.fp.reset_lockout(pin)` (optional callback
+  `done(ok, restarted, error)`): gatekeeper verifies the PIN in t2-fpd, which then restarts its
+  HAL to clear the sensor's failure count (it lives in the HAL process only). Without it the
+  finger stays refused after a `lockout-pin`, and failed touches keep counting toward it.
+- One `start()` is one authentication session of the sensor: after a failed touch the next touch is tried in the same HAL authentication (t2-fprintd keeps it
+  running across the VerifyStop/VerifyStart this module sends after a no-match).
+- Panel: t2-fpd does not refuse a verify with the panel off. When the panel goes off during a
+  verify, t2-fpd cancels and starts the HAL's authentication again. Whether a touch with the panel off is
+  recognized on our stack is not tested yet: until it is, tie `start()`/`stop()` to the
+  locker's panel-on/off (or idle) handling. `start()` and `stop()` are idempotent, and a
+  restarted daemon is picked up automatically.
 - Shell-level hook without code changes: `python3 /usr/share/titan2-fingerprint/python/t2_fp_unlock.py
-  --timeout 30` exits 0 on a match (1 no match/too many, 2 unavailable/no fingers, 3 timeout).
+  --timeout 30` exits 0 on a match (1 too many / locked out, 2 unavailable/no fingers, 3
+  timeout).
 
 PC test (mock fprintd on a private bus): `dbus-run-session -- python3 test_t2_fp_unlock.py`
-(6 cases: match, hint+match, no-match+match, too many, no fingers, timeout; checks that the
-device is always released).
+(9 cases: match, hint+match, no-match+match, too many, no limit of our own, timed lockout,
+locked out at the start, no fingers, timeout; checks that the device is always released).
+With the real t2-fprintd and t2-fpd (simulated HAL): `dbus-run-session -- sh
+../../vm/fprintd-session-dry.sh`.

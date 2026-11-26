@@ -27,12 +27,17 @@ XML = """<node>
   <method name="VerifyStop"/>
   <signal name="VerifyStatus"><arg type="s"/><arg type="b"/></signal>
  </interface>
+ <interface name="io.github.Serlk.Titan2.Fprint">
+  <signal name="Lockout"><arg type="s"/><arg type="u"/></signal>
+ </interface>
 </node>"""
 DEV = "/net/reactivated/Fprint/Device/0"
 
 
 class Mock:
-    """script: list of VerifyStatus results, one consumed per VerifyStart"""
+    """script: list of VerifyStatus results, one consumed per VerifyStart; "hint" adds a
+    done=False hint first, "lockout" is the Lockout signal + verify-unknown-error, "lockedout"
+    makes VerifyStart fail with the LockedOut error"""
 
     def __init__(self, conn, fingers, script):
         self.conn, self.fingers, self.script = conn, fingers, list(script)
@@ -41,10 +46,16 @@ class Mock:
         node = Gio.DBusNodeInfo.new_for_xml(XML)
         conn.register_object("/net/reactivated/Fprint/Manager", node.interfaces[0], self.call)
         conn.register_object(DEV, node.interfaces[1], self.call)
+        conn.register_object(DEV, node.interfaces[2], self.call)
 
     def emit(self, res, done):
         self.conn.emit_signal(None, DEV, "net.reactivated.Fprint.Device", "VerifyStatus",
                               GLib.Variant("(sb)", (res, done)))
+        return False
+
+    def emit_lockout(self, kind, sec):
+        self.conn.emit_signal(None, DEV, "io.github.Serlk.Titan2.Fprint", "Lockout",
+                              GLib.Variant("(su)", (kind, sec)))
         return False
 
     def call(self, conn, sender, path, iface, method, params, inv):
@@ -61,6 +72,11 @@ class Mock:
             self.claimed = False
         if method == "VerifyStart" and self.script:
             r = self.script.pop(0)
+            if r == "lockedout":
+                return inv.return_dbus_error("io.github.Serlk.Titan2.Fprint.Error.LockedOut", "pin")
+            if r == "lockout":
+                GLib.timeout_add(50, self.emit_lockout, "timed", 30)
+                r = "verify-unknown-error"
             if r == "hint":
                 GLib.timeout_add(50, self.emit, "verify-retry-scan", False)
                 r = self.script.pop(0)
@@ -109,6 +125,10 @@ def main():
         ("no match then match", ["right-index-finger"], ["verify-no-match", "verify-match"], [], 0,
          ["VerifyStart", "VerifyStop", "Release"]),
         ("too many", ["right-index-finger"], ["verify-no-match"] * 2, ["--tries", "2"], 1, ["VerifyStop", "Release"]),
+        ("no limit of our own", ["right-index-finger"], ["verify-no-match"] * 6 + ["verify-match"], [], 0,
+         ["VerifyStart", "VerifyStop", "Release"]),
+        ("timed lockout", ["right-index-finger"], ["verify-no-match", "lockout"], [], 1, ["VerifyStop", "Release"]),
+        ("locked out at the start", ["right-index-finger"], ["lockedout"], [], 1, ["VerifyStart", "Release"]),
         ("no fingers", [], [], [], 2, ["ListEnrolledFingers"]),
         ("timeout", ["right-index-finger"], [], ["--timeout", "2"], 3, ["VerifyStop", "Release"]),
     ]

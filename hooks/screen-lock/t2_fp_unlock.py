@@ -16,13 +16,22 @@ Use from the locker (GLib main loop already running):
 
 on_match() is called once per start() on "verify-match"; on_status(code, text)
 reports what the locker may show (finger hints, "no fingers enrolled",
-"too many attempts", "fingerprint unavailable"). start()/stop() are idempotent.
-The sensor needs the panel on (t2-fpd rejects a verify while the screen is
-off), so a locker stops on panel off and starts on panel on.
+"try again", "locked out", "fingerprint unavailable"). start()/stop() are
+idempotent.
+
+One start() is one authentication session of the sensor: after a touch without a match the session stays open and the next
+touch is tried in it (t2-fprintd keeps the HAL's authenticate() running across
+fprintd's VerifyStop/VerifyStart). It ends on a match, on stop(), or on the
+sensor's lockout: "lockout" (timed: scanning starts again by itself when the
+time is up) or "lockout-pin" (15 failed touches since the last match: until
+the PIN is entered; scanning stops). After the user unlocked with the PIN, call
+reset_lockout(pin) so that the next start() can use the finger again: it ends
+the sensor's failure count (t2-fpd restarts its HAL for that). max_tries
+(default 0 = no limit of our own) stops earlier, with "too-many".
 
 Command line (tests, shell hooks): python3 t2_fp_unlock.py [--tries N]
 [--timeout SEC] [--user NAME] -> exit 0 on match, 1 no match / too many
-tries, 2 unavailable or no fingers, 3 timeout.
+tries / locked out, 2 unavailable or no fingers, 3 timeout.
 T2_FP_BUS=session uses the session bus (PC tests with a mock daemon).
 """
 import os
@@ -37,6 +46,7 @@ BUS_NAME = "net.reactivated.Fprint"
 MGR_PATH = "/net/reactivated/Fprint/Manager"
 MGR_IFACE = "net.reactivated.Fprint.Manager"
 DEV_IFACE = "net.reactivated.Fprint.Device"
+EXT_IFACE = "io.github.Serlk.Titan2.Fprint"
 
 # VerifyStatus results of the fprintd API, done=False: keep scanning
 HINTS = {
@@ -59,7 +69,7 @@ class FingerprintUnlock:
 
     RETRY_UNAVAILABLE_MS = 3000
 
-    def __init__(self, on_match, on_status=None, user="", max_tries=5):
+    def __init__(self, on_match, on_status=None, user="", max_tries=0):
         self.on_match = on_match
         self.on_status = on_status or (lambda code, text: None)
         self.user = user
@@ -68,6 +78,8 @@ class FingerprintUnlock:
         self.bus = Gio.bus_get_sync(bus_type, None)
         self.dev_path = None
         self.sig = None
+        self.lsig = None
+        self.locked = None       # (kind, seconds) from the Lockout signal
         self.active = False      # start() called and not stopped
         self.claimed = False
         self.verifying = False
@@ -85,6 +97,29 @@ class FingerprintUnlock:
         self.active = True
         self.tries = 0
         self._begin()
+
+    def reset_lockout(self, pin, done=None):
+        """The PIN the user unlocked with ends the fingerprint lockout and failure count.
+        done(ok, restarted, error) is called when t2-fprintd answered."""
+        def finished(src, res, *_):
+            v, err = self._finish(src, res)
+            restarted = bool(v.unpack()[0]) if v is not None else False
+            _log("ResetLockout", restarted, err)
+            if done:
+                done(err is None, restarted, err)
+
+        def got_device(src, res, *_):
+            v, err = self._finish(src, res)
+            if err:
+                if done:
+                    done(False, False, err)
+                return
+            self.bus.call(BUS_NAME, v.unpack()[0], EXT_IFACE, "ResetLockout",
+                          GLib.Variant("(s)", (pin,)), GLib.VariantType.new("(b)"),
+                          Gio.DBusCallFlags.NONE, 20000, None, finished, None)
+        self.bus.call(BUS_NAME, MGR_PATH, MGR_IFACE, "GetDefaultDevice", None,
+                      GLib.VariantType.new("(o)"), Gio.DBusCallFlags.NONE, 10000, None,
+                      got_device, None)
 
     def stop(self):
         self.active = False
@@ -119,7 +154,8 @@ class FingerprintUnlock:
         except GLib.Error as e:
             if e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
                 return None, "cancelled"
-            return None, Gio.DBusError.get_remote_error(e) or e.message
+            # the error name and its text: LockedOut carries "timed N" / "pin" in the text
+            return None, "%s %s" % (Gio.DBusError.get_remote_error(e) or "", e.message)
 
     def _begin(self):
         self._clear_retry()
@@ -162,6 +198,10 @@ class FingerprintUnlock:
         self.sig = self.bus.signal_subscribe(
             BUS_NAME, DEV_IFACE, "VerifyStatus", self.dev_path, None,
             Gio.DBusSignalFlags.NONE, self._verify_status, None)
+        self.lsig = self.bus.signal_subscribe(
+            BUS_NAME, EXT_IFACE, "Lockout", self.dev_path, None,
+            Gio.DBusSignalFlags.NONE, self._lockout_signal, None)
+        self.locked = None
         self._verify_start()
 
     def _verify_start(self):
@@ -172,6 +212,8 @@ class FingerprintUnlock:
         _, err = self._finish(src, res)
         if err == "cancelled" or not self.active:
             return
+        if err and "LockedOut" in err:
+            return self._locked_out(err)
         if err:
             return self._unavailable(err)
         self.verifying = True
@@ -187,6 +229,8 @@ class FingerprintUnlock:
                 self._status("hint", HINTS[result])
             return
         # fprintd wants VerifyStop after a finished verify (teardown sends it)
+        if self.locked:
+            return self._locked_out(" ".join(str(x) for x in self.locked))
         if result == "verify-match":
             self.active = False
             self._teardown()
@@ -194,7 +238,7 @@ class FingerprintUnlock:
             self.on_match()
         elif result == "verify-no-match":
             self.tries += 1
-            if self.tries >= self.max_tries:
+            if self.max_tries and self.tries >= self.max_tries:
                 self.active = False
                 self._teardown()
                 self._status("too-many", "Too many attempts, use the PIN")
@@ -207,6 +251,31 @@ class FingerprintUnlock:
             self._verify_stop_then_start()
         else:  # verify-disconnected, verify-unknown-error
             self._unavailable(result)
+
+    def _lockout_signal(self, conn, sender, path, iface, signal, params, data):
+        kind, sec = params.unpack()
+        _log("Lockout", kind, sec)
+        self.locked = (kind, sec)
+
+    def _locked_out(self, why):
+        """why: "timed N" / "pin" (the Lockout signal or the LockedOut error)"""
+        words = why.split()
+        perm = "pin" in words
+        sec = 30
+        for w in words:
+            if w.isdigit():
+                sec = int(w)
+        self._teardown()
+        self.locked = None
+        if not self.active:
+            return
+        if perm:
+            self.active = False
+            self._status("lockout-pin", "Too many attempts: enter the PIN")
+        else:
+            self._status("lockout", "Too many attempts, try again in %d s" % sec)
+            self._clear_retry()
+            self.retry_id = GLib.timeout_add((sec + 1) * 1000, self._retry)
 
     def _verify_stop_then_start(self):
         self.verifying = False
@@ -239,6 +308,9 @@ class FingerprintUnlock:
         if self.sig:
             self.bus.signal_unsubscribe(self.sig)
             self.sig = None
+        if self.lsig:
+            self.bus.signal_unsubscribe(self.lsig)
+            self.lsig = None
         path = self.dev_path
         if path and self.verifying:
             self.bus.call(BUS_NAME, path, DEV_IFACE, "VerifyStop", None, None,
@@ -263,13 +335,16 @@ class FingerprintUnlock:
         if self.sig:
             self.bus.signal_unsubscribe(self.sig)
             self.sig = None
+        if self.lsig:
+            self.bus.signal_unsubscribe(self.lsig)
+            self.lsig = None
 
 
 def main(argv):
     import argparse
 
     ap = argparse.ArgumentParser(description="Verify a fingerprint over fprintd D-Bus")
-    ap.add_argument("--tries", type=int, default=5)
+    ap.add_argument("--tries", type=int, default=0)
     ap.add_argument("--timeout", type=int, default=30)
     ap.add_argument("--user", default="")
     a = ap.parse_args(argv)
@@ -283,7 +358,7 @@ def main(argv):
     def status(code, text):
         print(f"{code}: {text}", flush=True)
         rc["last"] = code
-        if code == "too-many":
+        if code in ("too-many", "lockout", "lockout-pin"):
             rc["v"] = 1
             loop.quit()
         elif code == "no-fingers":

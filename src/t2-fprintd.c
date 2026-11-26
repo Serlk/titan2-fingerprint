@@ -11,7 +11,35 @@
  * (trusted enrollment needs a gatekeeper token; fprintd's EnrollStart has no
  * PIN):  PinSet(s current, s new), PinClear(), EnrollUnlock(s pin, u ttl) -> u,
  * EnrollLock(), GetEnrollState() -> (b pin_set, u unlocked_seconds, s mode),
- * SetScreen(b on) (root). All but SetScreen act on the claimed user.
+ * SetScreen(b on) (root). All but SetScreen and ResetLockout act on the claimed
+ * user. Signal Lockout(s kind, u seconds): the sensor's lockout after too many
+ * failed touches, kind "timed" (seconds left, it ends by itself) or "pin" (15
+ * failed touches since the last match: only the PIN ends it); while it lasts
+ * VerifyStart fails with io.github.Serlk.Titan2.Fprint.Error.LockedOut ("timed N"
+ * / "pin"). ResetLockout(s pin) -> (b restarted): the caller's own PIN, verified
+ * by gatekeeper, ends the lockout and the failure count; t2-fpd restarts its HAL
+ * for that (restarted = true; the connection comes back by itself). No claim is
+ * needed: every user may do it for their own prints. GetLockout() -> (s kind,
+ * u seconds, u fails_since_match): kind none | timed | pin, for everyone.
+ * SetUserPin(s user, s current, s new, b force) -> (s how): the PIN sync of the
+ * PAM password change (pam_t2fp.so). user "" = the caller; another user, and
+ * force, root only. how = set (there was none) | changed | unchanged (force:
+ * the gatekeeper PIN is the new one already) | replaced (force: the gatekeeper
+ * PIN matched neither, so it was cleared and set anew, with a new gatekeeper user
+ * id; the account password is the one secret). Wrong current without force:
+ * io.github.Serlk.Titan2.Fprint.Error.WrongPin. No claim needed.
+ *
+ * Verification is one authentication session: one HAL
+ * authenticate() for all touches. A touch without a match is reported as
+ * fprintd does ("verify-no-match", done), but the HAL keeps authenticating:
+ * VerifyStop parks the running authentication for up to 3 s, and a VerifyStart
+ * for the same user and finger within that time takes it over instead of a new
+ * authenticate() (pam_fprintd and the lock screen restart at once). A touch
+ * result that arrives while parked is delivered by that VerifyStart. Release,
+ * another operation, another finger or the 3 s end the parked authentication
+ * with a cancel. Touches without a verdict (too fast, poor image) are hints
+ * with done = false; a lockout ends the verify with "verify-unknown-error"
+ * after the Lockout signal.
  *
  * Runs as root (it owns the bus name, reads callers' credentials and keeps the
  * root-owned finger map); never loads vendor code. Authorization without
@@ -244,6 +272,7 @@ static int nev;
 static time_t hal_retry;
 
 static void hal_lost(void);
+static void hal_connect(void);
 
 /* one line from the HAL socket into out; 1 = got one, 0 = timeout, -1 = closed */
 static int hal_line(char *out, size_t max, int ms)
@@ -288,6 +317,11 @@ static int hal_call(char *reply, size_t max, int ms, const char *fmt, ...)
 
 	if (reply && max)
 		reply[0] = 0;
+	if (hal_fd < 0) {
+		/* t2-fpd may have restarted (a PIN reset does that): try at once, not in 2 s */
+		hal_retry = 0;
+		hal_connect();
+	}
 	if (hal_fd < 0) {
 		if (reply)
 			snprintf(reply, max, "fingerprint HAL daemon t2-fpd not connected");
@@ -344,7 +378,24 @@ static struct {
 	bool stages_seen;
 	int stages;
 	bool finger_needed;
+	bool verify_done;	/* VerifyStatus with done sent, VerifyStop not yet called */
+	bool parked;		/* VerifyStop came, the HAL keeps authenticating */
+	uint64_t park_ms;
+	long park_gid;
+	uint32_t park_fid;
+	char held[32];		/* a result that came while parked or done ("" none) */
+	uint64_t held_ms;
 } dev;
+
+#define PARK_MS 3000
+
+static uint64_t now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static void emit_status(const char *member, const char *result, bool done)
 {
@@ -412,7 +463,34 @@ static void stop_action(void)
 		hal_call(NULL, 0, 5000, "cancel");
 	dev.hal_running = false;
 	dev.action = A_NONE;
+	dev.parked = false;
+	dev.verify_done = false;
+	dev.held[0] = 0;
 	set_finger_needed(false);
+}
+
+/* end a parked authentication (cancel in the HAL) before anything else uses the sensor */
+static void unpark(const char *why)
+{
+	if (!dev.parked)
+		return;
+	LOG("parked authentication ended (%s)", why);
+	if (dev.hal_running)
+		hal_call(NULL, 0, 5000, "cancel");
+	dev.hal_running = false;
+	dev.parked = false;
+	dev.held[0] = 0;
+}
+
+static void emit_lockout(const char *kind, unsigned sec)
+{
+	DBusMessage *s = dbus_message_new_signal(DEV_PATH, EXT_IFACE, "Lockout");
+	dbus_uint32_t u = sec;
+
+	LOG("Lockout %s %u", kind, sec);
+	dbus_message_append_args(s, DBUS_TYPE_STRING, &kind, DBUS_TYPE_UINT32, &u, DBUS_TYPE_INVALID);
+	dbus_connection_send(bus, s, NULL);
+	dbus_message_unref(s);
 }
 
 static void release_claim(const char *why)
@@ -435,10 +513,12 @@ static void hal_lost(void)
 		LOG("lost t2-fpd");
 	}
 	hal_retry = time(NULL) + 1;
+	dev.parked = false;
+	dev.held[0] = 0;
 	if (dev.hal_running) {
 		dev.hal_running = false;
 		set_finger_needed(false);
-		if (dev.action == A_VERIFY)
+		if (dev.action == A_VERIFY && !dev.verify_done)
 			emit_status("VerifyStatus", "verify-disconnected", true);
 		else if (dev.action == A_ENROLL)
 			emit_status("EnrollStatus", "enroll-disconnected", true);
@@ -708,6 +788,7 @@ static int delete_all(const char *user, char *why, size_t n)
 	long gid = user_gid(user, false);
 	int rc = 0;
 
+	unpark("delete");
 	if (gid >= 0 && count_fingers(user))
 		rc = hal_call(why, n, 15000, "remove %ld 0", gid);
 	del_user_fingers(user);
@@ -789,6 +870,7 @@ static void m_delete_finger(DBusMessage *m)
 		reply_error(m, ERR "NoEnrolledPrints", "Fingerprint for finger %s is not enrolled", name);
 		return;
 	}
+	unpark("delete");
 	rc = hal_call(why, sizeof(why), 15000, "remove %ld %u", gid, f->fid);
 	del_finger(f);
 	map_save();
@@ -848,6 +930,7 @@ static void m_verify_start(DBusMessage *m)
 		reply_error(m, ERR "AlreadyInUse", "Verification is already in progress");
 		return;
 	}
+	dev.verify_done = false;
 	gid = user_gid(dev.user, false);
 	if (gid < 0 || !count_fingers(dev.user)) {
 		reply_error(m, ERR "NoEnrolledPrints", "No fingerprints enrolled");
@@ -870,13 +953,40 @@ static void m_verify_start(DBusMessage *m)
 		}
 		dev.verify_fid = f->fid;
 	}
-	rc = hal_call(why, sizeof(why), 10000, "auth %ld %u", gid, dev.verify_fid);
-	if (rc) {
-		reply_error(m, ERR "Internal", "%s", why);
-		return;
+	if (dev.held[0] && now_ms() - dev.held_ms > PARK_MS)
+		dev.held[0] = 0;	/* too old to belong to this attempt */
+	if (dev.parked && dev.hal_running && dev.park_gid == gid && dev.park_fid == dev.verify_fid) {
+		/* the same authentication goes on: no new authenticate() in the HAL */
+		dev.parked = false;
+		LOG("verify takes over the running authentication (parked %llu ms)",
+		    (unsigned long long)(now_ms() - dev.park_ms));
+	} else {
+		unsigned sec;
+
+		unpark("another verify");
+		/* a match while parked ended the HAL's authentication: it is held, not lost */
+		if (!(dev.held[0] && !strcmp(dev.held, "verify-match") && dev.park_gid == gid &&
+		      dev.park_fid == dev.verify_fid)) {
+			dev.held[0] = 0;
+			rc = hal_call(why, sizeof(why), 10000, "auth %ld %u 0", gid, dev.verify_fid);
+			if (rc == 1 && !strncmp(why, "lockout-pin", 11)) {
+				reply_error(m, EXT_IFACE ".Error.LockedOut", "pin");
+				return;
+			}
+			if (rc == 1 && sscanf(why, "lockout %u", &sec) == 1) {
+				reply_error(m, EXT_IFACE ".Error.LockedOut", "timed %u", sec);
+				return;
+			}
+			if (rc) {
+				reply_error(m, ERR "Internal", "%s", why);
+				return;
+			}
+			dev.hal_running = true;
+		}
 	}
+	dev.park_gid = gid;
+	dev.park_fid = dev.verify_fid;
 	dev.action = A_VERIFY;
-	dev.hal_running = true;
 	reply_empty(m);
 	set_finger_needed(true);
 	sel = dev.finger < 0 ? "any" : finger_names[dev.finger];
@@ -888,6 +998,17 @@ static void m_verify_start(DBusMessage *m)
 		dbus_message_unref(s);
 	}
 	LOG("verify %s for %s", sel, dev.user);
+	if (dev.held[0]) {
+		/* the result of a touch made between VerifyStop and this VerifyStart */
+		bool match = !strcmp(dev.held, "verify-match");
+
+		LOG("delivering the result held from the gap: %s", dev.held);
+		dev.verify_done = true;
+		if (match || !dev.hal_running)
+			set_finger_needed(false);
+		emit_status("VerifyStatus", dev.held, true);
+		dev.held[0] = 0;
+	}
 }
 
 static void m_stop(DBusMessage *m, enum action a)
@@ -897,6 +1018,16 @@ static void m_stop(DBusMessage *m, enum action a)
 	if (dev.action != a) {
 		reply_error(m, ERR "NoActionInProgress", "No %s in progress",
 			    a == A_VERIFY ? "verification" : "enrollment");
+		return;
+	}
+	if (a == A_VERIFY && dev.hal_running) {
+		/* keep the HAL's authentication: a VerifyStart may follow at once */
+		dev.action = A_NONE;
+		dev.verify_done = false;
+		dev.parked = true;
+		dev.park_ms = now_ms();
+		set_finger_needed(false);
+		reply_empty(m);
 		return;
 	}
 	stop_action();
@@ -930,6 +1061,7 @@ static void m_enroll_start(DBusMessage *m)
 		reply_error(m, ERR "AlreadyInUse", "Another operation is already in progress");
 		return;
 	}
+	unpark("enroll");
 	gid = user_gid(dev.user, true);
 	if (gid < 0) {
 		reply_error(m, ERR "Internal", "Too many users");
@@ -1064,6 +1196,196 @@ static void m_pin_clear(DBusMessage *m)
 		return;
 	}
 	reply_empty(m);
+}
+
+/* one field "key=value" of t2-fpd's status line */
+static bool status_field(const char *st, const char *key, char *out, size_t max)
+{
+	size_t kl = strlen(key);
+	const char *p = st;
+
+	while ((p = strstr(p, key))) {
+		if ((p == st || p[-1] == ' ') && p[kl] == '=') {
+			size_t n = strcspn(p + kl + 1, " ");
+
+			snprintf(out, max, "%.*s", (int)n, p + kl + 1);
+			return true;
+		}
+		p += kl;
+	}
+	return false;
+}
+
+static void m_get_lockout(DBusMessage *m)
+{
+	char st[600], kind[16] = "none", v[16];
+	dbus_uint32_t sec = 0, fails = 0;
+	const char *k = kind;
+	DBusMessage *r;
+	long left;
+
+	if (hal_call(st, sizeof(st), 5000, "status")) {
+		reply_error(m, ERR "Internal", "%s", st);
+		return;
+	}
+	status_field(st, "lockout_kind", kind, sizeof(kind));
+	if (status_field(st, "lockout", v, sizeof(v)) && (left = strtol(v, NULL, 10)) > 0)
+		sec = left;
+	if (status_field(st, "fails_since_match", v, sizeof(v)))
+		fails = strtoul(v, NULL, 10);
+	r = dbus_message_new_method_return(m);
+	dbus_message_append_args(r, DBUS_TYPE_STRING, &k, DBUS_TYPE_UINT32, &sec, DBUS_TYPE_UINT32,
+				 &fails, DBUS_TYPE_INVALID);
+	dbus_connection_send(bus, r, NULL);
+	dbus_message_unref(r);
+}
+
+/* the gatekeeper PIN follows the account password (pam_t2fp.so password) */
+static void m_set_user_pin(DBusMessage *m)
+{
+	const char *req, *cur, *pin, *how;
+	char hc[260], hn[260], why[256] = "", user[64];
+	dbus_bool_t force;
+	struct caller c;
+	DBusError err;
+	DBusMessage *r;
+	bool had;
+	long gid;
+	int rc;
+
+	dbus_error_init(&err);
+	if (!dbus_message_get_args(m, &err, DBUS_TYPE_STRING, &req, DBUS_TYPE_STRING, &cur,
+				   DBUS_TYPE_STRING, &pin, DBUS_TYPE_BOOLEAN, &force, DBUS_TYPE_INVALID)) {
+		reply_error(m, DBUS_ERROR_INVALID_ARGS, "%s", err.message);
+		dbus_error_free(&err);
+		return;
+	}
+	if (!get_caller(m, &c)) {
+		reply_error(m, ERR "Internal", "Cannot identify the caller");
+		return;
+	}
+	snprintf(user, sizeof(user), "%s", *req ? req : c.name);
+	if (c.uid != 0 && (strcmp(user, c.name) || force)) {
+		reply_error(m, ERR "PermissionDenied", "another user's PIN, or force: root only");
+		return;
+	}
+	if (strlen(cur) > 120 || strlen(pin) > 120 || strlen(pin) < 4) {
+		reply_error(m, DBUS_ERROR_INVALID_ARGS, "the PIN needs 4 to 120 characters");
+		return;
+	}
+	if (!getpwnam(user)) {
+		reply_error(m, ERR "Internal", "Unknown user %s", user);
+		return;
+	}
+	gid = user_gid(user, true);
+	if (gid < 0) {
+		reply_error(m, ERR "Internal", "Too many users");
+		return;
+	}
+	had = !hal_call(why, sizeof(why), 5000, "pin-state %ld", gid) && strstr(why, "pin=1");
+	if (*cur)
+		hex(cur, hc, sizeof(hc));
+	else
+		strcpy(hc, "-");
+	hex(pin, hn, sizeof(hn));
+	how = had ? "changed" : "set";
+	rc = (!had || *cur || !force) ? hal_call(why, sizeof(why), 20000, "pin-set %ld %s %s", gid,
+						 had ? hc : "-", hn) : 1;
+	if (rc == 1 && force && had && strncmp(why, "throttled", 9)) {
+		/* already the new one (set by hand before)? then nothing is replaced: same user id */
+		if (!hal_call(why, sizeof(why), 20000, "unlock %ld %s 10", gid, hn)) {
+			hal_call(NULL, 0, 5000, "lock %ld", gid);
+			how = "unchanged";
+			rc = 0;
+		} else {
+			/* the gatekeeper PIN is not the old password: the account password wins */
+			LOG("%s: gatekeeper PIN does not match the old password (%s): replacing it", user,
+			    *cur ? "it was refused" : "no current password given");
+			rc = hal_call(why, sizeof(why), 10000, "pin-clear %ld", gid);
+			if (!rc)
+				rc = hal_call(why, sizeof(why), 20000, "pin-set %ld - %s", gid, hn);
+			how = "replaced";
+		}
+	}
+	explicit_bzero(hc, sizeof(hc));
+	explicit_bzero(hn, sizeof(hn));
+	LOG("%s: gatekeeper PIN %s", user, rc ? "not changed" : how);
+	if (rc) {
+		if (!strncmp(why, "wrong-pin", 9) || !strncmp(why, "need-current", 12))
+			reply_error(m, EXT_IFACE ".Error.WrongPin", "the current PIN does not match");
+		else if (!strncmp(why, "throttled", 9))
+			reply_error(m, ERR "PermissionDenied", "Too many attempts: retry later");
+		else
+			reply_error(m, ERR "Internal", "%s", why);
+		return;
+	}
+	r = dbus_message_new_method_return(m);
+	dbus_message_append_args(r, DBUS_TYPE_STRING, &how, DBUS_TYPE_INVALID);
+	dbus_connection_send(bus, r, NULL);
+	dbus_message_unref(r);
+}
+
+/* the PIN ends a lockout: t2-fpd restarts its HAL, the failure count lives there */
+static void m_reset_lockout(DBusMessage *m)
+{
+	const char *pin;
+	char hp[260], why[256];
+	struct caller c;
+	DBusError err;
+	DBusMessage *r;
+	dbus_bool_t restarted;
+	long gid;
+	int rc;
+
+	dbus_error_init(&err);
+	if (!dbus_message_get_args(m, &err, DBUS_TYPE_STRING, &pin, DBUS_TYPE_INVALID)) {
+		reply_error(m, DBUS_ERROR_INVALID_ARGS, "%s", err.message);
+		dbus_error_free(&err);
+		return;
+	}
+	if (!get_caller(m, &c)) {
+		reply_error(m, ERR "Internal", "Cannot identify the caller");
+		return;
+	}
+	if (strlen(pin) > 120 || !*pin) {
+		reply_error(m, DBUS_ERROR_INVALID_ARGS, "bad PIN");
+		return;
+	}
+	if (dev.action != A_NONE) {
+		reply_error(m, ERR "AlreadyInUse", "Another operation is already in progress");
+		return;
+	}
+	gid = user_gid(c.name, false);
+	if (gid < 0) {
+		reply_error(m, ERR "NoEnrolledPrints", "No fingerprints enrolled");
+		return;
+	}
+	unpark("lockout reset");
+	hex(pin, hp, sizeof(hp));
+	rc = hal_call(why, sizeof(why), 20000, "unlock %ld %s 10 reset", gid, hp);
+	explicit_bzero(hp, sizeof(hp));
+	if (rc) {
+		LOG("%s: lockout reset refused: %s", c.name, why);
+		if (!strncmp(why, "wrong-pin", 9))
+			reply_error(m, ERR "PermissionDenied", "Wrong PIN");
+		else if (!strncmp(why, "throttled", 9))
+			reply_error(m, ERR "PermissionDenied", "Too many attempts: retry in %d ms",
+				    atoi(why + 10));
+		else if (!strncmp(why, "no-pin", 6))
+			reply_error(m, ERR "PermissionDenied", "No PIN set (t2-fpctl pin set)");
+		else
+			reply_error(m, ERR "Internal", "%s", why);
+		return;
+	}
+	restarted = strstr(why, "restart") != NULL;
+	LOG("%s: PIN verified for the lockout reset%s", c.name,
+	    restarted ? ": t2-fpd restarts its HAL" : " (nothing to reset)");
+	if (!restarted)
+		hal_call(NULL, 0, 5000, "lock %ld", gid);
+	r = dbus_message_new_method_return(m);
+	dbus_message_append_args(r, DBUS_TYPE_BOOLEAN, &restarted, DBUS_TYPE_INVALID);
+	dbus_connection_send(bus, r, NULL);
+	dbus_message_unref(r);
 }
 
 static void m_unlock(DBusMessage *m)
@@ -1219,23 +1541,65 @@ static void process_event(char *l)
 	unsigned a, b, c;
 	int v;
 
+	bool verifying = dev.action == A_VERIFY || dev.parked;
+	bool live = dev.action == A_VERIFY && !dev.verify_done;	/* a client waits for a result */
+	char res[32];
+	int n, acq;
+
 	if (!dev.hal_running)
 		return;
-	if (sscanf(l, "ev acquired %d", &v) == 1) {
-		const char *s = acquired_status(v, dev.action == A_ENROLL);
+	if (verifying && sscanf(l, "ev touch %d %31s %d %u", &n, res, &acq, &b) == 4) {
+		const char *st = NULL;
+
+		if (!strcmp(res, "match")) {
+			/* the HAL's authentication is over; a wrong finger is a no-match, done */
+			bool match = dev.verify_fid ? b == dev.verify_fid
+				   : (find_fid(dev.user, b) != NULL || dev.park_gid == user_gid(dev.user, false));
+
+			dev.hal_running = false;
+			set_finger_needed(false);
+			st = match ? "verify-match" : "verify-no-match";
+		} else if (!strcmp(res, "fail")) {
+			st = "verify-no-match";	/* the HAL keeps authenticating */
+		} else if (live) {
+			/* no verdict: a hint, the verify goes on */
+			const char *h = acquired_status(acq, false);
+
+			emit_status("VerifyStatus", h ? h : "verify-retry-scan", false);
+			return;
+		} else {
+			return;
+		}
+		LOG("touch %d: %s (acquired %d)%s", n, st, acq, live ? "" : ", held: no verify waiting");
+		if (live) {
+			dev.verify_done = true;
+			emit_status("VerifyStatus", st, true);
+		} else {
+			snprintf(dev.held, sizeof(dev.held), "%s", st);
+			dev.held_ms = now_ms();
+		}
+		if (!dev.hal_running)
+			dev.parked = false;
+	} else if (verifying && sscanf(l, "ev auth-end %31s %d", res, &v) == 2) {
+		bool perm = !strcmp(res, "lockout-pin");
+
+		if (perm || !strcmp(res, "lockout")) {
+			dev.hal_running = false;
+			dev.parked = false;
+			dev.held[0] = 0;
+			set_finger_needed(false);
+			emit_lockout(perm ? "pin" : "timed", perm ? 0 : v);
+			if (live) {
+				dev.verify_done = true;
+				emit_status("VerifyStatus", "verify-unknown-error", true);
+			}
+		}
+		/* match: handled with its touch; error: by "ev error"; cancel: ours */
+	} else if (dev.action == A_ENROLL && sscanf(l, "ev acquired %d", &v) == 1) {
+		const char *s = acquired_status(v, true);
 
 		if (s)
-			emit_status(dev.action == A_ENROLL ? "EnrollStatus" : "VerifyStatus", s, false);
-	} else if (dev.action == A_VERIFY && sscanf(l, "ev authenticated %u %u", &a, &b) == 2) {
-		bool match = b && (dev.verify_fid ? b == dev.verify_fid
-				   : (find_fid(dev.user, b) != NULL ||
-				      (long)a == user_gid(dev.user, false)));
-
-		if (!b)
-			hal_call(NULL, 0, 5000, "cancel");	/* the HAL keeps listening after a reject */
-		dev.hal_running = false;
-		set_finger_needed(false);
-		emit_status("VerifyStatus", match ? "verify-match" : "verify-no-match", true);
+			emit_status("EnrollStatus", s, false);
 	} else if (dev.action == A_ENROLL && sscanf(l, "ev enrolling %u %u %u", &a, &b, &c) == 3) {
 		if (!dev.stages_seen) {
 			dbus_int32_t s = c + 1;
@@ -1259,14 +1623,20 @@ static void process_event(char *l)
 
 		if (v == E_CANCELED && !dev.hal_running)
 			return;
+		if (v == E_LOCKOUT && (dev.action == A_VERIFY || dev.parked))
+			return;		/* "ev auth-end lockout" follows and reports it */
 		dev.hal_running = false;
+		dev.parked = false;
 		set_finger_needed(false);
-		if (dev.action == A_VERIFY) {
+		if (dev.action == A_VERIFY && dev.verify_done) {
+			return;		/* reported already; VerifyStop will find the HAL idle */
+		} else if (dev.action == A_VERIFY) {
+			dev.verify_done = true;
 			s = v == E_HW_UNAVAILABLE ? "verify-disconnected" : "verify-unknown-error";
 			if (v == E_LOCKOUT)
 				LOG("sensor locked out after too many failures");
 			emit_status("VerifyStatus", s, true);
-		} else {
+		} else if (dev.action == A_ENROLL) {
 			s = v == E_NO_SPACE ? "enroll-data-full"
 			  : v == E_HW_UNAVAILABLE ? "enroll-disconnected"
 			  : v == E_TIMEOUT || v == E_UNABLE_TO_PROCESS ? "enroll-failed"
@@ -1358,6 +1728,10 @@ static const char x_dev[] =
 	"  <method name=\"PinClear\"/>\n"
 	"  <method name=\"EnrollUnlock\"><arg type=\"s\" name=\"pin\" direction=\"in\"/><arg type=\"u\" name=\"ttl\" direction=\"in\"/><arg type=\"u\" name=\"seconds\" direction=\"out\"/></method>\n"
 	"  <method name=\"EnrollLock\"/>\n"
+	"  <signal name=\"Lockout\"><arg type=\"s\" name=\"kind\"/><arg type=\"u\" name=\"seconds\"/></signal>\n"
+	"  <method name=\"ResetLockout\"><arg type=\"s\" name=\"pin\" direction=\"in\"/><arg type=\"b\" name=\"restarted\" direction=\"out\"/></method>\n"
+	"  <method name=\"GetLockout\"><arg type=\"s\" name=\"kind\" direction=\"out\"/><arg type=\"u\" name=\"seconds\" direction=\"out\"/><arg type=\"u\" name=\"fails_since_match\" direction=\"out\"/></method>\n"
+	"  <method name=\"SetUserPin\"><arg type=\"s\" name=\"user\" direction=\"in\"/><arg type=\"s\" name=\"current\" direction=\"in\"/><arg type=\"s\" name=\"new\" direction=\"in\"/><arg type=\"b\" name=\"force\" direction=\"in\"/><arg type=\"s\" name=\"how\" direction=\"out\"/></method>\n"
 	"  <method name=\"GetEnrollState\"><arg type=\"b\" name=\"pin_set\" direction=\"out\"/><arg type=\"u\" name=\"unlocked_seconds\" direction=\"out\"/><arg type=\"s\" name=\"token_mode\" direction=\"out\"/></method>\n"
 	"  <method name=\"SetScreen\"><arg type=\"b\" name=\"on\" direction=\"in\"/></method>\n"
 	" </interface>\n";
@@ -1476,6 +1850,9 @@ static DBusHandlerResult filter(DBusConnection *c, DBusMessage *m, void *u)
 	else if (IS(EXT_IFACE, "PinSet")) m_pin_set(m);
 	else if (IS(EXT_IFACE, "PinClear")) m_pin_clear(m);
 	else if (IS(EXT_IFACE, "EnrollUnlock")) m_unlock(m);
+	else if (IS(EXT_IFACE, "ResetLockout")) m_reset_lockout(m);
+	else if (IS(EXT_IFACE, "GetLockout")) m_get_lockout(m);
+	else if (IS(EXT_IFACE, "SetUserPin")) m_set_user_pin(m);
 	else if (IS(EXT_IFACE, "EnrollLock")) m_lock(m);
 	else if (IS(EXT_IFACE, "GetEnrollState")) m_state(m);
 	else if (IS(EXT_IFACE, "SetScreen")) m_set_screen(m);
@@ -1571,6 +1948,8 @@ int main(int argc, char **argv)
 		while (dbus_connection_dispatch(bus) == DBUS_DISPATCH_DATA_REMAINS)
 			;
 		process_events();
+		if (dev.parked && now_ms() - dev.park_ms > PARK_MS)
+			unpark("no VerifyStart within 3 s");
 		dbus_connection_flush(bus);
 		if (!dbus_connection_get_unix_fd(bus, &fd))
 			return 1;
