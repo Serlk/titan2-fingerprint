@@ -13,7 +13,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 11 insertions(+), 1 deletion(-)
 
 diff --git a/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts b/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts
-index 6e6efbae6e32..0b8ec2772ae6 100644
+index 6f536c9dec67..dea02d4229c4 100644
 --- a/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts
 @@ -180,11 +180,12 @@ fingerprint {
@@ -30,7 +30,7 @@ index 6e6efbae6e32..0b8ec2772ae6 100644
  	};
  
  	/*
-@@ -430,6 +431,15 @@ pins-irq {
+@@ -432,6 +433,15 @@ pins-irq {
  		};
  	};
  

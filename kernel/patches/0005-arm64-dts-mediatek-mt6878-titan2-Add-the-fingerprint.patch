@@ -19,7 +19,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 107 insertions(+)
 
 diff --git a/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts b/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts
-index b2944644361f..6e6efbae6e32 100644
+index 6c329a8c1b2b..6f536c9dec67 100644
 --- a/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts
 @@ -89,6 +89,19 @@ dpmaif_mem: dpmaif-memory {
@@ -92,7 +92,7 @@ index b2944644361f..6e6efbae6e32 100644
  	/*
  	 * Nodes the stock LK requires when it completes the device tree
  	 * (titan2-docs: docs/lk-boot-requirements.md);
-@@ -350,6 +406,45 @@ pins-keys {
+@@ -352,6 +408,45 @@ pins-keys {
  			bias-pull-up;
  		};
  	};
@@ -138,7 +138,7 @@ index b2944644361f..6e6efbae6e32 100644
  };
  
  /*
-@@ -858,6 +953,18 @@ mt6369_vtp: vtp {
+@@ -860,6 +955,18 @@ mt6369_vtp: vtp {
  				regulator-max-microvolt = <2800000>;
  			};
  
