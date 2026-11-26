@@ -5,7 +5,8 @@
 # Titan 2 fingerprint reader on mainline: the FocalTech HAL of the phone's own firmware
 # loaded through bionic_translation (t2-fp, t2-fpd, t2-fprintd), and the TrustKernel
 # supplicant service (t2-teed); subpackage -pam: the lock screen PAM stacks. Contains no
-# vendor files. Source: this repository (`make dist`, then `abuild checksum`).
+# vendor files. Source: this repository (`make dist`, then titan2-tools' scripts/t2-repo.sh aport,
+# which writes the sha512sums; by hand: `abuild checksum`).
 pkgname=titan2-fingerprint
 pkgver=0.4
 pkgrel=0
