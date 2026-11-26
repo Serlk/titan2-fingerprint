@@ -1,22 +1,24 @@
 {
-    // Titan 2 override of the FocalTech HAL configuration (the HAL reads
-    // <data home>/ff_config.json over its built-in defaults). Only what Linux
-    // changes: the sensor sits on SPI1 (spi1 of the factory device tree, "tee-only"), events come
-    // through poll() on /dev/focaltech_fp, no vndbinder.
-    "driver": {
-        "event_type": 3,
-        "spi_bus_num": 1,
-        "spi_c_s_num": 0,
-        "enable_fasync": false,
-        "enable_spidev": false,
-        "logcat_driver": false
-    },
-    "extension": {
-        "enable_vndbinder_service": false,
-        "enable_fast_screen_unlock": false
-    },
     "diagnosis": {
-        "framework_log_level": 3,
-        "enable_logcat_trustlet": true
+        "framework_log_level": {
+            "type": "enum",
+            "value": 2,
+            "names": ["all", "verbose", "debug", "info", "warning", "error", "disabled"]
+        },
+        "algorithm_log_level": {
+            "type": "enum",
+            "value": 2,
+            "names": ["all", "verbose", "debug", "info", "warning", "error", "disabled"]
+        },
+        "firmware_log_level": {
+            "type": "enum",
+            "value": 3,
+            "names": ["all", "verbose", "debug", "info", "warning", "error", "disabled"]
+        },
+        "enable_algorithm_log": true,
+        "enable_trustlet_native_log": true,
+        "enable_logcat_spi_data": false,
+        "enable_logcat_more_data": false,
+        "enable_dump_diag_data": false
     }
 }

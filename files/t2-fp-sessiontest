@@ -1,0 +1,398 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+#
+# t2-fp-sessiontest: phone acceptance of the one-session-per-boot fingerprint daemon.
+# Runs on the phone as root, with t2-fpd as the only holder of the HAL and every
+# operation a t2-fp client command:
+#
+#   T2_PIN=1234 t2-fp-sessiontest [-o DIR] [-n N] [-e N] [-r N] [-g SEC] [-u SEC] [-m] [-a] [-y]
+#     -o DIR  output directory (default /root/fp-sessiontest-YYYYmmdd-HHMMSS)
+#     -n N    authentications in the main run (default 20)
+#     -e N    enroll-then-cancel cycles spread over the main run (default 5; 0 = none)
+#     -r N    daemon restarts at the end, each followed by one authentication (default 5)
+#     -g SEC  extra pause between "stop" and "start" of a restart (default 0: the daemon's
+#             own minimum decides)
+#     -u SEC  length of the system suspend (default 40; 0 = skip the suspend)
+#     -m      suspend by hand (you press the power key and wake the phone) instead of
+#             an RTC alarm and "echo mem > /sys/power/state"
+#     -a      report screen off/on through the daemon ("t2-fp screen 0|1") instead of
+#             asking you to press the power key
+#     -y      do not wait for Enter before the run starts
+#
+# The run, in this order:
+#   start   trace_ioctl=1, kernel log capture, one daemon restart so that its INIT_DRIVER
+#           is in the capture; a finger must already be enrolled (t2-fp enroll)
+#   main    N authentications back to back, each with a touch. Between them: after
+#           authentication 5 a screen off/on, after 10 a system suspend, and the
+#           enroll-then-cancel cycles (two accepted touches, then cancel)
+#   restart N times: stop the daemon, start it, one authentication
+# A lockout after too many failed attempts does not count as an attempt: it is ended with
+# a PIN verify (T2_PIN) or waited out, and the same touch is asked for again.
+# Every touch is asked for with a banner and a bell: touch when it says TOUCH, lift when it
+# says LIFT. Use the enrolled finger throughout. Run it where the terminal survives a
+# suspend (the phone's own terminal, or tmux/screen over SSH).
+#
+# Criteria (summary.txt, PASS/FAIL each):
+#   1  no "crc mismatch" and no "set chip vio" line in the whole run (kernel log, daemon
+#      log, TEE log), counted apart for main and restart
+#   2  one INIT_DRIVER per daemon start; no INIT_DRIVER, FREE_DRIVER, ENABLE_POWER,
+#      DISABLE_POWER or "VDD on" in the main part; the daemon's pid does not change there
+#   3  at least 90 % MATCH in the main authentications (18 of 20)
+#   4  every main authentication has "acquired: 0 (good)" and a result (MATCH or no
+#      match), none ends in a timeout
+#   5  every enroll-then-cancel cycle reached its cancel after two accepted touches
+#   6  restart part: every restart is one FREE_DRIVER and one INIT_DRIVER, the sensor
+#      was off for at least the daemon's gap, and the authentication after it has a result
+# Verdict: PASS when 1..6 pass. If only the restart part fails (6, or criterion 1 only
+# there), the daemon model is accepted and the daemon must not re-open by itself:
+# T2_FPD_ARGS="-M 0" in /etc/conf.d/t2-fpd.
+set -u
+VERSION=2026-11-26a
+
+NAUTH=20 NENROLL=5 NRESTART=5 GAP=0 SUSP=40 MANUAL_SUSP=0 AUTO_SCREEN=0 ASK=1
+OUT=/root/fp-sessiontest-$(date +%Y%m%d-%H%M%S)
+while getopts o:n:e:r:g:u:mayh opt; do
+	case $opt in
+	o) OUT=$OPTARG ;;
+	n) NAUTH=$OPTARG ;;
+	e) NENROLL=$OPTARG ;;
+	r) NRESTART=$OPTARG ;;
+	g) GAP=$OPTARG ;;
+	u) SUSP=$OPTARG ;;
+	m) MANUAL_SUSP=1 ;;
+	a) AUTO_SCREEN=1 ;;
+	y) ASK=0 ;;
+	*) sed -n '5,49p' "$0"; exit 2 ;;
+	esac
+done
+PIN=${T2_PIN:-}
+# T2_ST_* overrides exist only for the PC dry run (vm/sessiontest-dry.sh)
+SYS=${T2_ST_SYS:-/sys/class/misc/focaltech_fp}
+PAR=${T2_ST_PAR:-/sys/module/focaltech_fp/parameters}
+T2FP=${T2_ST_T2FP:-/usr/bin/t2-fp}
+FPDLOG=${T2_ST_FPDLOG:-/var/log/t2-fpd.log}
+TEELOG=${T2_ST_TEELOG:-/data/vendor/t6/tkcore.log}
+KMSG=${T2_ST_KMSG:-/dev/kmsg}
+SVC=${T2_ST_SVC:-rc-service}
+LIFT=${T2_ST_LIFT:-1}
+
+die() { echo "t2-fp-sessiontest: $*" >&2; exit 1; }
+say() { echo "== $*"; echo "$(date +%T) $*" >>"$OUT/steps.log"; }
+st() { cat "$SYS/status" 2>/dev/null; }
+field() { st | tr ' ' '\n' | awk -v k="$1" 'p { print; exit } $0 == k { p = 1 }'; }
+clk() { "$T2FP" now 2>/dev/null; }
+fsize() { if [ -r "$1" ]; then wc -c <"$1"; else echo 0; fi; }
+part() { echo "$1" | awk -v k="$2" '{ for (i = 1; i < NF; i++) if ($i == k) { print $(i + 1); exit } }'; }
+# a marker in the kernel log: the parts of the run are cut at these lines
+RUN=$$-$(date +%s)
+mark() { echo "t2-fp-sessiontest: MARK $RUN $1" >>"$KMSG" 2>/dev/null || :; echo "$(date +%T) MARK $1 $(clk)" >>"$OUT/steps.log"; }
+banner() {
+	printf '\n\033[1;7m%s\033[0m\n' "############################################################"
+	printf '\033[1;7m##  %-54s##\033[0m\n' "$1"
+	printf '\033[1;7m%s\033[0m\n' "############################################################"
+	printf '\a'
+}
+fpdpid() { $SVC t2-fpd status >/dev/null 2>&1 && ${T2_ST_PIDCMD:-pgrep -x android.hardwar} 2>/dev/null | head -1; }
+daemon_field() { "$T2FP" status 2>/dev/null | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }
+wait_daemon() {	# wait_daemon SECONDS: until the daemon answers with an open session
+	wd=0
+	while [ $wd -lt "$1" ]; do
+		wm=$(daemon_field mode)
+		[ "$wm" = real ] || [ "$wm" = fake ] && return 0
+		[ "$wm" = unavailable ] && return 2
+		sleep 1; wd=$((wd + 1))
+	done
+	return 1
+}
+
+[ "$(id -u)" = 0 ] || die "run as root"
+mkdir -p "$OUT" || die "cannot create $OUT"
+: >"$OUT/steps.log"
+say "t2-fp-sessiontest $VERSION, kernel $(uname -r), output $OUT"
+[ -r "$SYS/status" ] || die "no $SYS/status (focaltech_fp not loaded)"
+[ -n "$(field vdd_off_ms)" ] || die "old focaltech_fp: status has no vdd_off_ms (need the driver with min_off_ms)"
+"$T2FP" now >/dev/null 2>&1 || die "old $T2FP"
+"$T2FP" status >/dev/null 2>&1
+case $? in
+0) ;;
+7) die "t2-fpd keeps the HAL closed until the next boot (t2-fp status; $FPDLOG): reboot first" ;;
+*) die "t2-fpd does not answer: rc-service t2-fpd start (and check $FPDLOG)" ;;
+esac
+"$T2FP" list >"$OUT/list-before.txt" 2>&1
+grep -q 'templates of group .*: complete [0-9]' "$OUT/list-before.txt" ||
+	die "no enrolled finger (t2-fp list): enroll one first with 'T2_PIN=... t2-fp enroll'"
+[ "$NENROLL" = 0 ] || [ -n "$PIN" ] || die "set T2_PIN for the enroll-then-cancel cycles (or -e 0)"
+
+{
+	echo "## build"; uname -a
+	echo "## packages"; for p in bionic_translation titan2-fingerprint; do apk list -I "$p" 2>/dev/null; done
+	echo "## parameters"; for p in "$PAR"/*; do echo "$(basename "$p")=$(cat "$p" 2>/dev/null)"; done
+	echo "## status before"; st
+	echo "## daemon"; "$T2FP" status 2>&1
+	echo "## templates"; cat "$OUT/list-before.txt"
+} >"$OUT/env.txt" 2>&1
+
+if [ $ASK = 1 ] && [ -t 0 ]; then
+	printf '\nThis run asks for about %s touches of the ENROLLED finger. Watch this screen:\n' "$((NAUTH + 2 * NENROLL + NRESTART))"
+	printf 'touch at TOUCH, lift at LIFT. Press Enter to start... '
+	read -r _
+fi
+
+# --- start: capture, and one daemon start inside the capture ------------------
+echo 1 >"$PAR/trace_ioctl" 2>/dev/null
+if [ -c "$KMSG" ]; then
+	cat "$KMSG" >"$OUT/kmsg.raw" 2>/dev/null &
+else
+	tail -n +1 -f "$KMSG" >"$OUT/kmsg.raw" 2>/dev/null &	# dry run: a plain file
+fi
+KPID=$!
+trap 'kill $KPID 2>/dev/null; echo 0 >"$PAR/trace_ioctl" 2>/dev/null' EXIT
+FPD0=$(fsize "$FPDLOG")
+TEE0=$(fsize "$TEELOG")
+sleep 1
+mark start
+say "restarting t2-fpd so that this daemon start is in the capture"
+$SVC t2-fpd restart >>"$OUT/steps.log" 2>&1
+wait_daemon 90 || die "t2-fpd did not come back within 90 s (t2-fp status; $FPDLOG)"
+PID_MAIN0=$(fpdpid)
+say "daemon up: pid ${PID_MAIN0:-?}, $("$T2FP" status 2>/dev/null | sed -n 's/^t2-fp: daemon //p')"
+
+# A lockout is not an attempt. Exit 8 (timed: every 5 failed touches since the last match)
+# is waited out until the daemon allows authentication again: a PIN verify would restart the
+# HAL, which is not ours to do in a test. Exit 9 (the
+# daemon requires the PIN at 15) is ended with a PIN verify when T2_PIN is set (the daemon
+# restarts its HAL); without a PIN the run stops.
+LOCKOUTS=0
+end_lockout() {	# end_lockout EXIT
+	LOCKOUTS=$((LOCKOUTS + 1))
+	left=$(daemon_field lockout)
+	if [ "$1" = 9 ] || [ "${left:-0}" -lt 0 ]; then
+		if [ -n "$PIN" ] && T2_PIN=$PIN "$T2FP" pin verify >>"$OUT/lockouts.txt" 2>&1; then
+			echo "$(date +%T) lockout $LOCKOUTS: PIN required; ended with a PIN verify (the daemon restarted its HAL)" >>"$OUT/lockouts.txt"
+			printf '   -> PIN REQUIRED (not an attempt): ended with the PIN, the HAL was restarted\n'
+			return 0
+		fi
+		echo "$(date +%T) lockout $LOCKOUTS: PIN required and no PIN given" >>"$OUT/lockouts.txt"
+		:
+		die "the daemon requires the PIN (15 failed touches since the last match): T2_PIN=... or t2-fp pin verify"
+	fi
+	printf '   -> LOCKOUT (not an attempt): waiting it out (%s s), do not touch\n' "${left:-30}"
+	w=0
+	while [ "$(daemon_field lockout_kind)" = timed ] && [ $w -lt $((${left:-30} + 15)) ]; do
+		sleep 1; w=$((w + 1))
+	done
+	echo "$(date +%T) lockout $LOCKOUTS waited out ($w s, ${left:-30} s announced)" >>"$OUT/lockouts.txt"
+}
+
+# one authentication with a touch: do_auth TAG FILE -> RES = match | nomatch | timeout | error
+# (-N 1: the session ends after one touch; without it a no-match keeps it open for the next)
+do_auth() {
+	lk=0
+	while :; do
+		banner "TOUCH THE SENSOR NOW  ($1)"
+		"$T2FP" -T -t 15 -N 1 auth >"$2" 2>&1
+		rc=$?
+		if { [ $rc = 8 ] || [ $rc = 9 ]; } && [ $lk -lt 5 ]; then
+			lk=$((lk + 1))
+			cp "$2" "$2.lockout$lk"
+			end_lockout $rc
+			continue
+		fi
+		break
+	done
+	if grep -q 'authenticated: .* MATCH' "$2"; then RES=match
+	elif grep -q 'authenticated: .* no match' "$2"; then RES=nomatch
+	elif [ $rc = 8 ] || [ $rc = 9 ]; then RES=lockout
+	elif [ $rc = 3 ] || grep -q 'error: 3 (timeout)' "$2"; then RES=timeout
+	else RES=error
+	fi
+	GOOD=$(grep -c 'acquired: 0 (good)' "$2")
+	printf '   -> %s (exit %s, acquired good %s)     \033[1mLIFT your finger\033[0m\n' "$RES" "$rc" "$GOOD"
+	echo "$1 $RES exit=$rc good=$GOOD" >>"$OUT/results.txt"
+	sleep "$LIFT"
+}
+
+do_enroll_cancel() {	# do_enroll_cancel N
+	banner "TOUCH, LIFT, TOUCH AGAIN  (enroll-then-cancel $1 of $NENROLL)"
+	T2_PIN=$PIN "$T2FP" -T -E 2 -t 40 enroll >"$OUT/enroll-$1.txt" 2>&1
+	rc=$?
+	if grep -q 'stage enroll-cancelled' "$OUT/enroll-$1.txt"; then r=cancelled; else r=failed; fi
+	printf '   -> enrollment %s (exit %s)     \033[1mLIFT your finger\033[0m\n' "$r" "$rc"
+	echo "enroll-$1 $r exit=$rc" >>"$OUT/results.txt"
+	sleep "$LIFT"
+}
+
+do_screen() {
+	mark screen-begin
+	if [ $AUTO_SCREEN = 1 ]; then
+		say "screen off/on reported through the daemon"
+		"$T2FP" screen 0 >>"$OUT/steps.log" 2>&1; sleep 3; "$T2FP" screen 1 >>"$OUT/steps.log" 2>&1
+	else
+		banner "SCREEN: power key OFF, wait 3 s, power key ON"
+		printf 'Then press Enter here... '
+		read -r _
+	fi
+	mark screen-end
+}
+
+do_suspend() {
+	[ "$SUSP" = 0 ] && { say "suspend skipped (-u 0)"; SLEPT=skipped; return; }
+	mark suspend-begin
+	c0=$(clk)
+	s0=$(cat /sys/power/suspend_stats/success 2>/dev/null || echo 0)
+	if [ $MANUAL_SUSP = 1 ]; then
+		banner "SUSPEND: let the phone sleep for $SUSP s or more, then wake it"
+		printf 'Press Enter after the wake-up... '
+		read -r _
+	else
+		say "suspending for $SUSP s (RTC alarm)"
+		echo 0 >/sys/class/rtc/rtc0/wakealarm 2>/dev/null
+		echo "+$SUSP" >/sys/class/rtc/rtc0/wakealarm 2>>"$OUT/steps.log" || say "WARNING: cannot set the RTC alarm"
+		echo mem >/sys/power/state 2>>"$OUT/steps.log" || say "WARNING: echo mem > /sys/power/state failed"
+		sleep 2
+	fi
+	c1=$(clk)
+	s1=$(cat /sys/power/suspend_stats/success 2>/dev/null || echo 0)
+	# boottime runs through the suspend, monotonic does not
+	SLEPT=$(awk -v b0="$(part "$c0" boot)" -v b1="$(part "$c1" boot)" -v m0="$(part "$c0" mono)" -v m1="$(part "$c1" mono)" \
+		'BEGIN { printf "%.0f", (b1 - b0) - (m1 - m0) }')
+	SUSP_OK=$((s1 - s0))
+	say "suspend: $SLEPT s asleep, $SUSP_OK successful suspend(s) counted by the kernel, last_hw_sleep $(cat /sys/power/suspend_stats/last_hw_sleep 2>/dev/null || echo n/a)"
+	mark suspend-end
+}
+
+# --- main: authentications, with the interludes ----------------------------------
+: >"$OUT/results.txt"; : >"$OUT/lockouts.txt"
+mark main-begin
+SLEPT=none SUSP_OK=0 E=0
+# enroll-then-cancel after these authentications (never at 5 or 10: screen and suspend)
+ESLOTS=$(awk -v n="$NAUTH" -v e="$NENROLL" 'BEGIN { if (e > 0) for (i = 1; i <= e; i++) { s = int(i * n / (e + 1)); if (s == 5 || s == 10) s++; printf "%d ", s } }')
+i=1
+while [ $i -le "$NAUTH" ]; do
+	do_auth "auth $i of $NAUTH" "$OUT/auth-$(printf %02d $i).txt"
+	for s in $ESLOTS; do
+		if [ "$s" = "$i" ]; then E=$((E + 1)); do_enroll_cancel $E; fi
+	done
+	[ $i = 5 ] && [ "$NAUTH" -gt 5 ] && do_screen
+	[ $i = 10 ] && [ "$NAUTH" -gt 10 ] && do_suspend
+	i=$((i + 1))
+done
+PID_MAIN1=$(fpdpid)
+UNASKED=$(daemon_field unasked_cancel)
+mark main-end
+FPD1=$(fsize "$FPDLOG")
+TEE1=$(fsize "$TEELOG")
+cp "$OUT/results.txt" "$OUT/results-main.txt"
+
+# --- restart part ----------------------------------------------------------------
+: >"$OUT/restarts.txt"
+R_BAD=0
+i=1
+while [ $i -le "$NRESTART" ]; do
+	mark "restart-$i-begin"
+	say "restart $i of $NRESTART: stop, ${GAP} s, start"
+	$SVC t2-fpd stop >>"$OUT/steps.log" 2>&1
+	[ "$GAP" = 0 ] || sleep "$GAP"
+	$SVC t2-fpd start >>"$OUT/steps.log" 2>&1
+	wait_daemon 120; w=$?
+	OFFMS=$(field off_before_on_ms)
+	if [ $w != 0 ]; then
+		say "restart $i: the daemon did not open the HAL again (mode $(daemon_field mode))"
+		echo "restart-$i daemon=down off_ms=$OFFMS" >>"$OUT/restarts.txt"
+		R_BAD=$((R_BAD + 1))
+	else
+		do_auth "after restart $i of $NRESTART" "$OUT/restart-auth-$i.txt"
+		echo "restart-$i daemon=up off_ms=$OFFMS auth=$RES good=$GOOD" >>"$OUT/restarts.txt"
+		case $RES in match | nomatch) ;; *) R_BAD=$((R_BAD + 1)) ;; esac
+	fi
+	mark "restart-$i-end"
+	i=$((i + 1))
+done
+mark end
+sleep 1
+kill $KPID 2>/dev/null
+echo 0 >"$PAR/trace_ioctl" 2>/dev/null
+banner "DONE. No more touches."
+st >"$OUT/status-after.txt"
+tail -c +$((FPD0 + 1)) "$FPDLOG" 2>/dev/null | head -c $((FPD1 - FPD0)) >"$OUT/fpd-main.log"
+tail -c +$((FPD1 + 1)) "$FPDLOG" 2>/dev/null >"$OUT/fpd-restart.log"
+tail -c +$((TEE0 + 1)) "$TEELOG" 2>/dev/null | head -c $((TEE1 - TEE0)) >"$OUT/tee-main.log"
+tail -c +$((TEE1 + 1)) "$TEELOG" 2>/dev/null >"$OUT/tee-restart.log"
+# the kernel log from our first marker on, cut into the parts of the run
+seg() { awk -v a="MARK $RUN $1\$" -v b="MARK $RUN $2\$" '$0 ~ a { p = 1 } p { print } $0 ~ b { p = 0 }' "$OUT/kmsg.raw"; }
+seg start end >"$OUT/kmsg-run.txt"
+seg start main-begin >"$OUT/kmsg-start.txt"
+seg main-begin main-end >"$OUT/kmsg-main.txt"
+seg main-end end >"$OUT/kmsg-restart.txt"
+
+# --- criteria -----------------------------------------------------------------
+cnt() { grep -a -c -i -E "$1" "$2" 2>/dev/null || true; }
+sum() { awk '{ s += $1 } END { print s + 0 }'; }
+BADRE='crc mismatch|set chip vio'
+BAD_MAIN=$( { cnt "$BADRE" "$OUT/kmsg-start.txt"; cnt "$BADRE" "$OUT/kmsg-main.txt"; cnt "$BADRE" "$OUT/fpd-main.log"; cnt "$BADRE" "$OUT/tee-main.log"; } | sum)
+BAD_REST=$( { cnt "$BADRE" "$OUT/kmsg-restart.txt"; cnt "$BADRE" "$OUT/fpd-restart.log"; cnt "$BADRE" "$OUT/tee-restart.log"; } | sum)
+ioc() { cnt "ioctl $1 " "$2"; }
+INIT_START=$(ioc INIT_DRIVER "$OUT/kmsg-start.txt")
+M_INIT=$(ioc INIT_DRIVER "$OUT/kmsg-main.txt") M_FREE=$(ioc FREE_DRIVER "$OUT/kmsg-main.txt")
+M_ON=$(ioc ENABLE_POWER "$OUT/kmsg-main.txt") M_OFF=$(ioc DISABLE_POWER "$OUT/kmsg-main.txt")
+M_VDD=$(cnt 'VDD on' "$OUT/kmsg-main.txt") M_RST=$(cnt 'ioctl RESET_DEVICE' "$OUT/kmsg-main.txt")
+R_INIT=$(ioc INIT_DRIVER "$OUT/kmsg-restart.txt") R_FREE=$(ioc FREE_DRIVER "$OUT/kmsg-restart.txt")
+R_VDD=$(cnt 'VDD on' "$OUT/kmsg-restart.txt")
+SCR_OFF=$(seg screen-begin screen-end | grep -c 'GET_EVENT_INFO -> 0 events 0x[0-9a-f]*[4567] ')
+SCR_ON=$(seg screen-begin screen-end | grep -c 'GET_EVENT_INFO -> 0 events 0x[0-9a-f]*[2367] ')
+A_N=$(grep -c '^auth ' "$OUT/results-main.txt")
+A_MATCH=$(grep -c '^auth .* match ' "$OUT/results-main.txt")
+A_NOMATCH=$(grep -c '^auth .* nomatch ' "$OUT/results-main.txt")
+A_TIMEOUT=$(grep -c '^auth .* timeout ' "$OUT/results-main.txt")
+A_ERROR=$(grep -c -E '^auth .* (error|lockout) ' "$OUT/results-main.txt")
+A_NOGOOD=$(grep '^auth ' "$OUT/results-main.txt" | grep -c 'good=0$')
+E_OK=$(grep -c '^enroll-.* cancelled ' "$OUT/results-main.txt")
+NEED=$(( (A_N * 9 + 9) / 10 ))
+
+pf() { if [ "$1" = 1 ]; then echo PASS; else echo FAIL; fi; }
+C1M=0; [ "$BAD_MAIN" = 0 ] && C1M=1
+C1R=0; [ "$BAD_REST" = 0 ] && C1R=1
+C2=0; [ "$INIT_START" = 1 ] && [ "$M_INIT" = 0 ] && [ "$M_FREE" = 0 ] && [ "$M_ON" = 0 ] && [ "$M_OFF" = 0 ] && [ "$M_VDD" = 0 ] &&
+	[ -n "$PID_MAIN0" ] && [ "$PID_MAIN0" = "$PID_MAIN1" ] && C2=1
+C3=0; [ "$A_N" -gt 0 ] && [ "$A_MATCH" -ge "$NEED" ] && C3=1
+C4=0; [ "$A_N" = "$NAUTH" ] && [ "$A_TIMEOUT" = 0 ] && [ "$A_ERROR" = 0 ] && [ "$A_NOGOOD" = 0 ] && C4=1
+C5=0; [ "$E_OK" = "$NENROLL" ] && C5=1
+# a power-on that came less than 1 s after the power-off (the daemon's smallest gap)
+R_SHORT=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^off_ms=/) { v = substr($i, 8); if (v == "" || v + 0 < 1000) n++ } } END { print n + 0 }' "$OUT/restarts.txt")
+C6=0; [ "$R_BAD" = 0 ] && [ "$R_SHORT" = 0 ] && [ "$R_INIT" = "$NRESTART" ] && [ "$R_FREE" = "$NRESTART" ] && C6=1
+if [ $C1M$C2$C3$C4$C5 = 11111 ] && [ $C1R$C6 = 11 ]; then
+	V="PASS"
+elif [ $C1M$C2$C3$C4$C5 = 11111 ]; then
+	V="PASS for the one-session daemon; the RESTART part failed: a re-open within one boot is not reliable. Set T2_FPD_ARGS=\"-M 0\" in /etc/conf.d/t2-fpd (no automatic re-open, unavailable until the next boot) and record the limitation"
+else
+	V="FAIL"
+fi
+{
+	echo "t2-fp-sessiontest $VERSION $(date '+%F %T')  kernel $(uname -r)"
+	echo "verdict: $V"
+	echo
+	echo "1  error lines ('crc mismatch', 'set chip vio'), main part:    $BAD_MAIN   $(pf $C1M)"
+	echo "1  the same, restart part:                                     $BAD_REST   $(pf $C1R)"
+	echo "2  one session: INIT_DRIVER at the daemon start $INIT_START (want 1); in the main part INIT $M_INIT FREE $M_FREE ENABLE_POWER $M_ON DISABLE_POWER $M_OFF 'VDD on' $M_VDD (want 0 each); daemon pid ${PID_MAIN0:-?} -> ${PID_MAIN1:-?}   $(pf $C2)"
+	echo "3  MATCH in the main authentications: $A_MATCH of $A_N (need $NEED)   $(pf $C3)"
+	echo "4  main authentications: $A_N run of $NAUTH, no match $A_NOMATCH, timeout $A_TIMEOUT, error $A_ERROR, without 'acquired good' $A_NOGOOD   $(pf $C4)"
+	echo "5  enroll-then-cancel cycles that reached the cancel: $E_OK of $NENROLL   $(pf $C5)"
+	echo "6  restarts: $NRESTART, INIT_DRIVER $R_INIT, FREE_DRIVER $R_FREE, 'VDD on' $R_VDD, restarts without a result after them $R_BAD, with the sensor off for less than 1 s $R_SHORT   $(pf $C6)"
+	echo
+	echo "not criteria, for the record:"
+	echo "   RESET_DEVICE ioctls in the main part:       $M_RST"
+	echo "   screen off/on: mask reads with SCREEN_OFF $SCR_OFF, with SCREEN_ON $SCR_ON (0/0 = the panel state did not reach the driver)"
+	echo "   suspend: asleep ${SLEPT} s (asked $SUSP), kernel counted $SUSP_OK successful suspend(s); whether it was the deep state is for the platform's own counters"
+	echo "   error 5 from the HAL without a cancel (daemon, main part): ${UNASKED:-?}"
+	echo "   lockouts met (not counted as attempts; timed ones waited out, a PIN requirement ended with T2_PIN): $LOCKOUTS, announced by the HAL in this daemon session: $(daemon_field lockouts)"
+	echo "   per restart (off_ms = how long the sensor supply was off before the power-on):"
+	sed 's/^/      /' "$OUT/restarts.txt"
+	echo "   'VDD on' lines:"
+	grep -a -h 'VDD on' "$OUT/kmsg-run.txt" | sed 's/^[^;]*;/      /'
+	echo
+	echo "files: env.txt results-main.txt results.txt restarts.txt auth-NN.txt enroll-N.txt restart-auth-N.txt kmsg.raw kmsg-{run,start,main,restart}.txt fpd-{main,restart}.log tee-{main,restart}.log status-after.txt steps.log"
+} >"$OUT/summary.txt"
+echo
+cat "$OUT/summary.txt"
+case $V in PASS) exit 0 ;; PASS*) exit 3 ;; *) exit 1 ;; esac

@@ -1,0 +1,548 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+#
+# t2-fp-matchtest: what the matcher sees. N authentications with the diagnostic log levels
+# on, and per touch the numbers the TA's algorithm prints: image quality, area and cond
+# against their thresholds, the match score against its threshold, and whether a template
+# or calibration update was saved. Runs on the phone as root, through the t2-fpd daemon:
+#
+#   [T2_PIN=1234] t2-fp-matchtest [-o DIR] [-n N] [-k] [-y]
+#   [T2_PIN=1234] t2-fp-matchtest -A [-o DIR] [-n N] [-m M] [-t SEC] [-w SEC] [-k] [-y]
+#     -o DIR  output directory (default /root/fp-matchtest-YYYYmmdd-HHMMSS)
+#     -n N    authentications (default 10; with -A: unlock attempts, default 20)
+#     -k      leave the diagnostic log levels on afterwards (default: back to what they
+#             were before the run)
+#     -y      do not wait for Enter before the run starts
+#     -A      the acceptance test of the open session:
+#             N unlock attempts, each ONE authentication session kept open across failed
+#             touches, at most M touches per attempt (-m, default 3), the session's time
+#             limit -t (default 40 s); -w SEC waits after the series for the template save
+#             (default 10). Counts and verdict: see "Acceptance mode" below.
+#
+# What it does:
+#   1. lists the TA's store and the HAL's two data directories: names, sizes and
+#      modification times only. Nothing is copied or opened.
+#   2. turns the diagnostic levels on (t2-fp-debuglog on: one daemon restart) unless they
+#      are on already, and checks what the HAL reports about them. It stops if the HAL
+#      reports one of the sensor-data dump switches as on.
+#   3. asks for N touches of the ENROLLED finger, one authentication each (banner and
+#      bell: touch at TOUCH, lift at LIFT). A lockout is not an attempt: it is ended with a
+#      PIN verify (T2_PIN) or waited out, and the touch is asked for again.
+#   4. cuts the daemon log, the TEE log and the kernel log into one piece per touch
+#      (touch-NN.log) and takes the algorithm's lines out of each (touch-NN.lines.txt).
+#   5. lists the stores again and says what appeared or changed, in particular
+#      ff_calibration-*.dat.
+#   6. writes summary.txt: one row per touch, the totals, the store changes, and the
+#      calibration lines of the HAL start.
+# Acceptance mode (-A), counted from HAL lines (focaltech:hal:*) and the daemon's own lines only;
+# the TA's lines that the HAL prints again (focaltech:ta:*, libfpsensor, tkcore) are not counted:
+#   per touch: first-image match = a match with no "rescan and try again" HAL line in that
+#     touch; match within the touch = any match; failed touch = AUTHENTICATED fid 0 or a touch
+#     that ended with an ACQUIRED alone ("t2-fpd: touch N: ..." lines cut the log into touches)
+#   per attempt: unlocked at touch 1, 2 or 3, or not
+#   lockouts: counted apart and not as attempts. A timed lockout (every 5 failed touches since
+#     the last match) is waited out, never shortened with the PIN, and the attempt is made
+#     again. An attempt without any touch is made again too. At 15 failed touches since the
+#     last match the daemon requires the PIN: the series STOPS there (verdict FAIL, stopped),
+#     and with T2_PIN the PIN is verified afterwards (the daemon restarts its HAL).
+#   pass: match within the touch >= 65 % of the touches; >= 90 % of the attempts (18 of 20)
+#     unlocked within M touches; 0 "crc mismatch" / "set chip vio" lines; >= 1
+#     __save_template_data in the run up to -w seconds after the last attempt.
+#   files: acceptance.txt (the counts and the verdict, also at the top of summary.txt),
+#     touches.txt (one row per touch), attempts.txt, attempt-NN.log, auth-NN.txt
+# The logs hold scores and thresholds, no image or sensor data: the dump switches stay off.
+# A value the script shows as "-" was not found in the log. That is "not observed", not
+# "did not happen": check the HAL's reported levels at the top of summary.txt first.
+set -u
+VERSION=2026-11-26a
+
+N= KEEP=0 ASK=1 ACCEPT=0 MAXT=3 ATO=40 SAVEWAIT=10
+OUT=/root/fp-matchtest-$(date +%Y%m%d-%H%M%S)
+while getopts o:n:kyAm:t:w:h opt; do
+	case $opt in
+	o) OUT=$OPTARG ;;
+	n) N=$OPTARG ;;
+	k) KEEP=1 ;;
+	y) ASK=0 ;;
+	A) ACCEPT=1 ;;
+	m) MAXT=$OPTARG ;;
+	t) ATO=$OPTARG ;;
+	w) SAVEWAIT=$OPTARG ;;
+	*) sed -n '5,56p' "$0"; exit 2 ;;
+	esac
+done
+if [ -z "$N" ]; then
+	if [ $ACCEPT = 1 ]; then N=20; else N=10; fi
+fi
+UNIT=touch
+[ $ACCEPT = 1 ] && UNIT=attempt
+PIN=${T2_PIN:-}
+# T2_MT_* overrides exist only for the PC dry run (vm/matchtest-dry.sh)
+T2FP=${T2_MT_T2FP:-/usr/bin/t2-fp}
+DEBUGLOG=${T2_MT_DEBUGLOG:-/usr/bin/t2-fp-debuglog}
+FPDLOG=${T2_MT_FPDLOG:-/var/log/t2-fpd.log}
+TEELOG=${T2_MT_TEELOG:-/data/vendor/t6/tkcore.log}
+KMSG=${T2_MT_KMSG:-/dev/kmsg}
+ROOT=${T2_VENDOR_ROOT:-/var/lib/titan2-vendor}
+# the fingerprint TA's directory in the TEE store (file names are hex-encoded ASCII)
+TASTORE=${T2_MT_TASTORE:-$ROOT/data/vendor/t6/fs/61636F46546C63656800000000003545}
+HALDIRS=${T2_MT_HALDIRS:-/data/vendor_de/0/fpdata /data/vendor/focaltech}
+LIFT=${T2_MT_LIFT:-2}
+
+die() { echo "t2-fp-matchtest: $*" >&2; exit 1; }
+say() { echo "== $*"; echo "$(date +%T) $*" >>"$OUT/steps.log"; }
+fsize() { if [ -r "$1" ]; then wc -c <"$1"; else echo 0; fi; }
+daemon_field() { "$T2FP" status 2>/dev/null | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }
+RUN=$$-$(date +%s)
+mark() { echo "t2-fp-matchtest: MARK $RUN $1" >>"$KMSG" 2>/dev/null || :; }
+banner() {
+	printf '\n\033[1;7m%s\033[0m\n' "############################################################"
+	printf '\033[1;7m##  %-54s##\033[0m\n' "$1"
+	printf '\033[1;7m%s\033[0m\n' "############################################################"
+	printf '\a'
+}
+# names (hex-decoded where they are hex), sizes, modification times: no file is opened
+store_list() {	# store_list FILE
+	{
+		for d in "$TASTORE" $HALDIRS; do
+			if [ ! -d "$d" ]; then echo "$d: absent"; continue; fi
+			echo "$d:"
+			ls -A "$d" 2>/dev/null | while IFS= read -r f; do
+				[ -f "$d/$f" ] || { echo "    [dir] $f"; continue; }
+				echo "$(stat -c '%s %Y %u' "$d/$f" 2>/dev/null) $f"
+			done | awk '
+				function unhex(h,    i, o, c, v) {
+					if (length(h) % 2 || h !~ /^[0-9A-Fa-f]+$/) return h
+					o = ""
+					for (i = 1; i < length(h); i += 2) {
+						v = (index("0123456789ABCDEF", toupper(substr(h, i, 1))) - 1) * 16
+						v += index("0123456789ABCDEF", toupper(substr(h, i + 1, 1))) - 1
+						if (v < 32 || v > 126) return h
+						o = o sprintf("%c", v)
+					}
+					return o
+				}
+				$1 == "[dir]" { print "    " $0; next }
+				{ printf "    %-40s %9d bytes  mtime %s  uid %s\n", unhex($4), $1, $2, $3 }' | sort
+		done
+	} >"$1" 2>&1
+}
+
+[ "$(id -u)" = 0 ] || die "run as root"
+mkdir -p "$OUT" || die "cannot create $OUT"
+: >"$OUT/steps.log"
+say "t2-fp-matchtest $VERSION, kernel $(uname -r), output $OUT"
+"$T2FP" status >/dev/null 2>&1 || die "t2-fpd does not answer (t2-fp status)"
+[ -x "$DEBUGLOG" ] || die "no $DEBUGLOG"
+"$T2FP" list >"$OUT/list.txt" 2>&1
+grep -q 'templates of group .*: complete [0-9]' "$OUT/list.txt" ||
+	die "no enrolled finger (t2-fp list): enroll one first with 'T2_PIN=... t2-fp enroll'"
+
+# --- 1. the stores before ------------------------------------------------------
+store_list "$OUT/store-before.txt"
+
+# --- 2. diagnostic levels on -----------------------------------------------------
+WAS_ON=0
+"$DEBUGLOG" status 2>/dev/null | grep -q '^override installed' && WAS_ON=1
+START0=$(fsize "$FPDLOG")
+if [ $WAS_ON = 1 ]; then
+	say "diagnostic levels are on already"
+	"$DEBUGLOG" status >"$OUT/debuglog.txt" 2>&1
+else
+	say "turning the diagnostic levels on (one daemon restart)"
+	"$DEBUGLOG" on >"$OUT/debuglog.txt" 2>&1 || { cat "$OUT/debuglog.txt"; die "t2-fp-debuglog on failed"; }
+fi
+restore() {
+	if [ $WAS_ON = 0 ] && [ $KEEP = 0 ]; then
+		echo "== turning the diagnostic levels off again (one daemon restart)"
+		"$DEBUGLOG" off >>"$OUT/debuglog.txt" 2>&1
+	fi
+}
+if grep -q '^WARNING' "$OUT/debuglog.txt"; then
+	cat "$OUT/debuglog.txt"; restore
+	die "the HAL reports a sensor-data dump switch as on: not running with it"
+fi
+LEVELS=unconfirmed
+grep -q 'algorithm_log_level *: *debug' "$OUT/debuglog.txt" && LEVELS=confirmed
+grep -q 'override not read' "$OUT/debuglog.txt" && LEVELS="NOT READ by the HAL"
+say "diagnostic levels: $LEVELS"
+# the HAL start as far as calibration and stored data go (this start, or the last one)
+if [ $WAS_ON = 1 ]; then
+	START0=$(grep -a -b 'comm android.hardwar' "$FPDLOG" 2>/dev/null | tail -1 | cut -d: -f1)
+fi
+tail -c +$((${START0:-0} + 1)) "$FPDLOG" 2>/dev/null | head -c 2000000 >"$OUT/hal-start.log"
+cp "$OUT/debuglog.txt" "$OUT/debuglog-on.txt"
+
+if [ $ASK = 1 ] && [ -t 0 ]; then
+	if [ $ACCEPT = 1 ]; then
+		printf '\n%s unlock attempts with the ENROLLED finger follow, up to %s touches each:\n' "$N" "$MAXT"
+		printf 'touch at TOUCH, lift at LIFT, and touch again when it says TOUCH AGAIN.\n'
+	else
+		printf '\n%s touches of the ENROLLED finger follow: touch at TOUCH, lift at LIFT.\n' "$N"
+	fi
+	printf 'Press Enter to start... '
+	read -r _
+fi
+
+# --- 3. the touches ----------------------------------------------------------------
+if [ -c "$KMSG" ]; then
+	cat "$KMSG" >"$OUT/kmsg.raw" 2>/dev/null &
+else
+	tail -n +1 -f "$KMSG" >"$OUT/kmsg.raw" 2>/dev/null &
+fi
+KPID=$!
+trap 'kill $KPID 2>/dev/null' EXIT
+sleep 1
+# A lockout is not an attempt. Exit 8 (timed: every 5 failed touches since the last match)
+# is waited out until the daemon allows authentication again: a PIN verify would restart the
+# HAL, which is not ours to do in a test. Exit 9 (the
+# daemon requires the PIN at 15) is ended with a PIN verify when T2_PIN is set (the daemon
+# restarts its HAL); without a PIN the run stops.
+LOCKOUTS=0
+end_lockout() {	# end_lockout EXIT
+	LOCKOUTS=$((LOCKOUTS + 1))
+	left=$(daemon_field lockout)
+	if [ "$1" = 9 ] || [ "${left:-0}" -lt 0 ]; then
+		if [ -n "$PIN" ] && T2_PIN=$PIN "$T2FP" pin verify >>"$OUT/lockouts.txt" 2>&1; then
+			echo "$(date +%T) lockout $LOCKOUTS: PIN required; ended with a PIN verify (the daemon restarted its HAL)" >>"$OUT/lockouts.txt"
+			printf '   -> PIN REQUIRED (not an attempt): ended with the PIN, the HAL was restarted\n'
+			return 0
+		fi
+		echo "$(date +%T) lockout $LOCKOUTS: PIN required and no PIN given" >>"$OUT/lockouts.txt"
+		restore
+		die "the daemon requires the PIN (15 failed touches since the last match): T2_PIN=... or t2-fp pin verify"
+	fi
+	printf '   -> LOCKOUT (not an attempt): waiting it out (%s s), do not touch\n' "${left:-30}"
+	w=0
+	while [ "$(daemon_field lockout_kind)" = timed ] && [ $w -lt $((${left:-30} + 15)) ]; do
+		sleep 1; w=$((w + 1))
+	done
+	echo "$(date +%T) lockout $LOCKOUTS waited out ($w s, ${left:-30} s announced)" >>"$OUT/lockouts.txt"
+}
+: >"$OUT/results.txt"; : >"$OUT/lockouts.txt"
+SER_F0=$(fsize "$FPDLOG"); SER_T0=$(fsize "$TEELOG")
+mark series-begin
+i=1
+[ $ACCEPT = 1 ] || while [ $i -le "$N" ]; do
+	nn=$(printf %02d $i)
+	lk=0
+	while :; do
+		F0=$(fsize "$FPDLOG"); T0=$(fsize "$TEELOG")
+		mark "touch-$nn-begin"
+		banner "TOUCH THE SENSOR NOW  (touch $i of $N)"
+		"$T2FP" -T -t 15 -N 1 auth >"$OUT/auth-$nn.txt" 2>&1
+		rc=$?
+		if { [ $rc = 8 ] || [ $rc = 9 ]; } && [ $lk -lt 5 ]; then
+			lk=$((lk + 1))
+			end_lockout $rc
+			continue
+		fi
+		break
+	done
+	if grep -q 'authenticated: .* MATCH' "$OUT/auth-$nn.txt"; then RES=MATCH
+	elif grep -q 'authenticated: .* no match' "$OUT/auth-$nn.txt"; then RES=no-match
+	elif [ $rc = 8 ] || [ $rc = 9 ]; then RES=lockout
+	elif [ $rc = 3 ] || grep -q 'error: 3 (timeout)' "$OUT/auth-$nn.txt"; then RES=timeout
+	else RES=error
+	fi
+	printf '   -> %s     \033[1mLIFT your finger\033[0m\n' "$RES"
+	# the template and calibration updates come after the result
+	sleep "$LIFT"
+	mark "touch-$nn-end"
+	sleep 0.3
+	{
+		echo "## touch $nn: $RES (t2-fp exit $rc)"
+		echo "## daemon log"; tail -c +$((F0 + 1)) "$FPDLOG" 2>/dev/null
+		echo "## TEE log"; tail -c +$((T0 + 1)) "$TEELOG" 2>/dev/null
+		echo "## kernel log"
+		awk -v a="MARK $RUN touch-$nn-begin\$" -v b="MARK $RUN touch-$nn-end\$" '$0 ~ a { p = 1 } p { print } $0 ~ b { p = 0 }' "$OUT/kmsg.raw"
+	} >"$OUT/touch-$nn.log"
+	echo "$nn $RES" >>"$OUT/results.txt"
+	i=$((i + 1))
+done
+
+# --- 3A. acceptance: one open session per attempt ----------------------------------
+: >"$OUT/attempts.txt"
+redo=0 STOPPED=
+[ $ACCEPT = 1 ] && while [ $i -le "$N" ]; do
+	nn=$(printf %02d $i)
+	F0=$(fsize "$FPDLOG"); T0=$(fsize "$TEELOG")
+	mark "attempt-$nn-begin"
+	banner "TOUCH THE SENSOR NOW  (attempt $i of $N, up to $MAXT touches)"
+	# the per-touch lines of t2-fp drive the banners: after a failed touch, touch again
+	{ "$T2FP" -T -t "$ATO" -N "$MAXT" auth; echo $? >"$OUT/rc"; } 2>&1 | tee "$OUT/auth-$nn.txt" |
+	while IFS= read -r l; do
+		case $l in
+		*"t2-fp: touch "*": MATCH"*) printf '   %s\n' "${l#*t2-fp: }" ;;
+		*"t2-fp: touch "*"try again"*)
+			printf '   %s\n' "${l#*t2-fp: }"
+			k=${l#*t2-fp: touch }; k=${k%%:*}
+			[ "$k" -lt "$MAXT" ] 2>/dev/null && banner "LIFT, THEN TOUCH AGAIN  (touch $((k + 1)) of $MAXT)" ;;
+		esac
+	done
+	rc=$(cat "$OUT/rc" 2>/dev/null || echo 5)
+	K=$(grep -c 't2-fp: touch [0-9]*:' "$OUT/auth-$nn.txt")
+	if [ "$rc" = 8 ]; then
+		RES=lockout
+	elif [ "$rc" = 9 ]; then RES=pin-required
+	elif [ "$rc" = 0 ]; then RES=unlocked
+	elif [ "$rc" = 3 ] && [ "$K" = 0 ]; then RES=no-touch
+	elif [ "$rc" = 4 ]; then RES=not-unlocked
+	else RES=error
+	fi
+	printf '   -> %s after %s touch(es) (t2-fp exit %s)     \033[1mLIFT your finger\033[0m\n' "$RES" "$K" "$rc"
+	sleep "$LIFT"
+	mark "attempt-$nn-end"
+	sleep 0.3
+	# a lockout or an attempt without a touch is not an attempt: its log is kept as -rN
+	if [ $RES = lockout ] || [ $RES = no-touch ] || [ $RES = pin-required ]; then
+		redo=$((redo + 1)); sfx=-r$redo
+	else
+		sfx=
+	fi
+	{
+		echo "## attempt $nn$sfx: $RES after $K touch(es) (t2-fp exit $rc)"
+		echo "## daemon log"; tail -c +$((F0 + 1)) "$FPDLOG" 2>/dev/null
+		echo "## TEE log"; tail -c +$((T0 + 1)) "$TEELOG" 2>/dev/null
+		echo "## kernel log"
+		awk -v a="MARK $RUN attempt-$nn-begin\$" -v b="MARK $RUN attempt-$nn-end\$" '$0 ~ a { p = 1 } p { print } $0 ~ b { p = 0 }' "$OUT/kmsg.raw"
+	} >"$OUT/attempt-$nn$sfx.log"
+	[ -n "$sfx" ] && mv "$OUT/auth-$nn.txt" "$OUT/auth-$nn$sfx.txt"
+	if [ $RES = lockout ]; then
+		echo "$nn$sfx lockout" >>"$OUT/attempts.txt"
+		end_lockout 8
+		continue
+	fi
+	if [ $RES = pin-required ]; then
+		# the daemon stops at 15 failed touches since the last match: so does the series
+		echo "$nn$sfx pin-required" >>"$OUT/attempts.txt"
+		STOPPED="the daemon required the PIN after $(daemon_field fails_since_match) failed touches since the last match (attempt $i)"
+		say "STOPPED: $STOPPED"
+		break
+	fi
+	if [ $RES = no-touch ]; then
+		echo "$nn$sfx no-touch" >>"$OUT/attempts.txt"
+		[ $redo -le $((N + 5)) ] || { restore; die "too many attempts without a touch"; }
+		printf '   -> no touch within %s s: the attempt is made again\n' "$ATO"
+		continue
+	fi
+	echo "$nn $RES" >>"$OUT/results.txt"
+	echo "$nn $RES touches=$K" >>"$OUT/attempts.txt"
+	i=$((i + 1))
+done
+if [ $ACCEPT = 1 ]; then
+	SER_F1=$(fsize "$FPDLOG"); SER_T1=$(fsize "$TEELOG")
+	if [ -n "$STOPPED" ]; then
+		banner "STOPPED: PIN REQUIRED. No more touches."
+		if [ -n "$PIN" ] && T2_PIN=$PIN "$T2FP" pin verify >>"$OUT/lockouts.txt" 2>&1; then
+			echo "$(date +%T) after the stop: PIN verified, the daemon restarted its HAL" >>"$OUT/lockouts.txt"
+			say "after the stop: PIN verified, the daemon restarted its HAL (failure count 0)"
+		else
+			say "after the stop: no PIN given; the fingerprint stays refused until t2-fp pin verify"
+		fi
+	fi
+	say "series done; waiting $SAVEWAIT s for the template save"
+	banner "DONE. No more touches. (waiting $SAVEWAIT s)"
+	sleep "$SAVEWAIT"
+fi
+mark series-end
+sleep 0.3
+SER_F2=$(fsize "$FPDLOG"); SER_T2=$(fsize "$TEELOG")
+kill $KPID 2>/dev/null
+[ $ACCEPT = 1 ] || banner "DONE. No more touches."
+
+# --- 4. the algorithm's lines per touch ----------------------------------------------
+ALG='image quality *=|farLevel|machScoreThr|match score *=|MaxMatchSccores|auth success score|unclassified auth result|authenticated fid|NO Need Update Template|match ok, fresh buf|__save_template_data|calibration|efc data|move too|non-fp|white image|fake-fp|acquired_info'
+: >"$OUT/table.txt"
+for f in "$OUT"/$UNIT-[0-9][0-9].log; do
+	[ -f "$f" ] || continue
+	nn=${f##*$UNIT-}; nn=${nn%.log}
+	grep -a -i -E "$ALG" "$f" >"$OUT/$UNIT-$nn.lines.txt"
+	awk -v nn="$nn" -v res="$(sed -n "s/^$nn //p" "$OUT/results.txt")" '
+	# the numbers of a line from the given key on, in order
+	function nums(l, key, out,    p, n) {
+		p = index(l, key)
+		if (!p) return 0
+		l = substr(l, p + length(key))
+		gsub(/0x[0-9a-fA-F]+/, " ", l)
+		gsub(/[^0-9-]+/, " ", l)
+		return split(l, out, " ")
+	}
+	function range(lo, hi) { return lo == "" ? "-" : (lo == hi ? lo : lo ".." hi) }
+	/image quality *=/ {
+		ids++
+		if (nums($0, "image quality", v) >= 5) {
+			q = v[1] + 0; qt = v[2]; a = v[3] + 0; at = v[4]; c = v[5] + 0
+			if (qlo == "" || q < qlo) qlo = q; if (qhi == "" || q > qhi) qhi = q
+			if (alo == "" || a < alo) alo = a; if (ahi == "" || a > ahi) ahi = a
+			if (clo == "" || c < clo) clo = c; if (chi == "" || c > chi) chi = c
+			if (q < qt + 0) qbad++
+			if (a < at + 0) abad++
+		}
+	}
+	/machScoreThr/ { if (nums($0, "machScoreThr", v) >= 1) sthr = v[1] }
+	/match score *=/ {
+		n = nums($0, "match score", v)
+		if (n >= 1 && (best == "" || v[1] + 0 > best)) best = v[1] + 0
+		if (n >= 2) sthr2 = v[2]
+	}
+	/MaxMatchSccores/ { if (nums($0, "MaxMatchSccores", v) >= 1 && (best == "" || v[1] + 0 > best)) best = v[1] + 0 }
+	/auth success score/ { p = index($0, "auth success score"); ok = substr($0, p + 19); sub(/[^0-9a-fA-Fx].*/, "", ok) }
+	/unclassified auth result: *-2/ { m2++ }
+	/__save_template_data|match ok, fresh buf/ { tsave++ }
+	/NO Need Update Template/ { noupd++ }
+	/updating the calibration data|calibration data.*sav|sav.*calibration data/ { csave++ }
+	END {
+		if (sthr == "") sthr = sthr2
+		printf "%s  %-9s ids %d  quality %s/thr %s  area %s/thr %s  cond %s  score %s/thr %s%s  no-match(-2) %d  template save %d (no update %d)  calibration save %d  below thr: quality %d area %d\n",
+			nn, res, ids, range(qlo, qhi), qt == "" ? "-" : qt, range(alo, ahi), at == "" ? "-" : at, range(clo, chi),
+			best == "" ? "-" : best, sthr == "" ? "-" : sthr, ok == "" ? "" : " (success score " ok ")",
+			m2, tsave, noupd, csave, qbad, abad
+	}' "$f" >>"$OUT/table.txt"
+done
+
+# --- 5. the stores after ----------------------------------------------------------------
+store_list "$OUT/store-after.txt"
+CAL_B=$(grep -c 'ff_calibration' "$OUT/store-before.txt")
+CAL_A=$(grep -c 'ff_calibration' "$OUT/store-after.txt")
+restore
+
+# --- 5A. acceptance counts ------------------------------------------------------------
+# one row per touch: ATTEMPT TOUCH RESULT rescans=R first=0|1 end=REASON, from the attempt
+# logs (lockout and no-touch runs included: their touches are touches; their attempts are not)
+if [ $ACCEPT = 1 ]; then
+	: >"$OUT/touches.txt"
+	for f in "$OUT"/attempt-[0-9][0-9]*.log; do
+		[ -f "$f" ] || continue
+		a=${f##*attempt-}; a=${a%.log}
+		sed -n '/^## daemon log$/,/^## TEE log$/p' "$f" | awk -v a="$a" '
+		# HAL lines only: the HAL tag, and not a TA line the HAL prints again
+		function hal(l) { return l ~ /focaltech:hal/ && l !~ /focaltech:ta|libfpsensor|tkcore/ }
+		hal($0) && /rescan and try again/ { r++ }
+		hal($0) && /abort rescan|finger is leaving|movement is too much|quality is too low|NOT a fingerprint|Fake fingerprint/ {
+			e = $0; sub(/.*focaltech:hal[^ ]* */, "", e); gsub(/ /, "_", e); reason = e
+		}
+		hal($0) { nhal++ }
+		/t2-fpd: touch [0-9]+: / {
+			t = $0; sub(/.*t2-fpd: touch /, "", t); k = t; sub(/:.*/, "", k)
+			if (t ~ /: match fid/) res = "match"
+			else if (t ~ /: no match/) res = "fail-fid0"
+			else if (t ~ /: no verdict/) res = "fail-acquired-only"
+			else res = "unknown"
+			printf "%s %s %s rescans=%d first=%d end=%s\n", a, k, res, r, (res == "match" && r == 0), reason == "" ? "-" : reason
+			r = 0; reason = ""
+		}
+		END { printf "# %s hal-lines %d\n", a, nhal }' >>"$OUT/touches.txt"
+	done
+	TT=$(grep -c -v '^#' "$OUT/touches.txt")
+	TM=$(grep -c ' match ' "$OUT/touches.txt")
+	TF=$(grep -c ' match rescans=0 first=1' "$OUT/touches.txt")
+	TX0=$(grep -c ' fail-fid0 ' "$OUT/touches.txt")
+	TXA=$(grep -c ' fail-acquired-only ' "$OUT/touches.txt")
+	HALL=$(awk '/^# / { s += $4 } END { print s + 0 }' "$OUT/touches.txt")
+	pct() { [ "$2" -gt 0 ] && echo $(( (100 * $1 + $2 / 2) / $2 )) || echo 0; }
+	# per counted attempt: the touch of its match (rows of attempt NN without a -rN suffix)
+	NA=0 U1=0 U2=0 U3=0 UX=0 U0=0
+	for a in $(awk '$2 == "unlocked" || $2 == "not-unlocked" || $2 == "error" { print $1 }' "$OUT/attempts.txt"); do
+		NA=$((NA + 1))
+		k=$(awk -v a="$a" '$1 == a && $3 == "match" { print $2; exit }' "$OUT/touches.txt")
+		case ${k:-0} in
+		0) U0=$((U0 + 1)) ;;
+		1) U1=$((U1 + 1)) ;;
+		2) U2=$((U2 + 1)) ;;
+		3) U3=$((U3 + 1)) ;;
+		*) UX=$((UX + 1)) ;;
+		esac
+	done
+	UW=$((U1 + U2 + U3)); [ "$MAXT" -gt 3 ] && UW=$((UW + UX))
+	NLOCK=$(grep -c ' lockout$' "$OUT/attempts.txt")
+	NPIN=$(grep -c ' pin-required$' "$OUT/attempts.txt")
+	NNOT=$(grep -c ' no-touch$' "$OUT/attempts.txt")
+	# crc / vio lines in the whole series: kernel log, daemon log, TEE log
+	SEG() { tail -c +$(($2 + 1)) "$1" 2>/dev/null | head -c $(($3 - $2)); }
+	{ cat "$OUT/kmsg.raw"; SEG "$FPDLOG" "$SER_F0" "$SER_F2"; SEG "$TEELOG" "$SER_T0" "$SER_T2"; } >"$OUT/series.log" 2>/dev/null
+	NCRC=$(grep -a -c 'crc mismatch' "$OUT/series.log")
+	NVIO=$(grep -a -c 'set chip vio' "$OUT/series.log")
+	NSAVE=$(grep -a -c '__save_template_data' "$OUT/series.log")
+	NSAVE_AFTER=$({ SEG "$FPDLOG" "$SER_F1" "$SER_F2"; SEG "$TEELOG" "$SER_T1" "$SER_T2"; } | grep -a -c '__save_template_data')
+	P1=FAIL; [ "$TT" -gt 0 ] && [ $((100 * TM)) -ge $((65 * TT)) ] && P1=PASS
+	P2=FAIL; [ "$NA" -gt 0 ] && [ $((10 * UW)) -ge $((9 * NA)) ] && P2=PASS
+	P3=FAIL; [ $((NCRC + NVIO)) = 0 ] && P3=PASS
+	P4=FAIL; [ "$NSAVE" -ge 1 ] && P4=PASS
+	V=PASS; for p in $P1 $P2 $P3 $P4; do [ $p = PASS ] || V=FAIL; done
+	[ -n "$STOPPED" ] && V="FAIL (stopped: PIN required)"
+	{
+		echo "## acceptance: $NA attempts, one open session each, up to $MAXT touches"
+		echo "touches: $TT   matched within the touch: $TM ($(pct "$TM" "$TT") %)   first-image match: $TF ($(pct "$TF" "$TT") %)"
+		echo "failed touches: $((TX0 + TXA))   (AUTHENTICATED fid 0: $TX0, ended with an ACQUIRED alone: $TXA)"
+		echo "attempts: $NA   unlocked at touch 1: $U1   at touch 2: $U2   at touch 3: $U3$([ "$MAXT" -gt 3 ] && echo "   later: $UX")   not unlocked: $U0"
+		echo "unlocked within $MAXT touches: $UW of $NA"
+		echo "lockouts (not attempts, waited out): $NLOCK   attempts made again for want of a touch: $NNOT"
+		[ -n "$STOPPED" ] && echo "STOPPED after $NA of $N attempts: $STOPPED"
+		echo "crc mismatch lines: $NCRC   set chip vio lines: $NVIO"
+		echo "__save_template_data: $NSAVE in the series up to $SAVEWAIT s after it ($NSAVE_AFTER after the last attempt)"
+		echo "HAL lines (focaltech:hal) in the attempts: $HALL"
+		[ "$HALL" -gt 0 ] || echo "WARNING: no focaltech:hal line in the daemon log: the first-image count cannot see rescans"
+		echo
+		echo "1 match within the touch >= 65 %:                 $P1 ($(pct "$TM" "$TT") %)"
+		echo "2 >= 90 % of attempts unlocked within $MAXT touches:  $P2 ($UW of $NA; target 18 of 20)"
+		echo "3 0 crc / vio lines:                              $P3 ($NCRC / $NVIO)"
+		echo "4 >= 1 __save_template_data:                      $P4 ($NSAVE)"
+		echo "verdict: $V"
+		echo
+		echo "for comparison, Android on the same phone (20 unlocks): 71 % of 28 touches within the touch, 61 % first image;"
+		echo "  15 attempts first image, 18 within the first touch, 20 within the session"
+	} >"$OUT/acceptance.txt"
+fi
+
+# --- 6. summary --------------------------------------------------------------------
+NM=$(grep -c ' MATCH$' "$OUT/results.txt")
+NNM=$(grep -c ' no-match$' "$OUT/results.txt")
+NOTHER=$(grep -c -v -E ' (MATCH|no-match)$' "$OUT/results.txt")
+{
+	echo "t2-fp-matchtest $VERSION $(date '+%F %T')  kernel $(uname -r)"
+	echo "packages: $(apk list -I bionic_translation titan2-fingerprint 2>/dev/null | awk '{ print $1 }' | tr '\n' ' ')"
+	echo
+	if [ $ACCEPT = 1 ]; then
+		cat "$OUT/acceptance.txt"
+		echo
+		echo "## attempts (lockout / no-touch runs are not attempts)"
+		sed 's/^/    /' "$OUT/attempts.txt"
+		echo "## touches (attempt touch result rescans first-image end-of-rescans)"
+		grep -v '^#' "$OUT/touches.txt" | sed 's/^/    /'
+		echo
+	else
+	echo "MATCH $NM of $N   (no match $NNM, other $NOTHER; lockouts met and not counted: $LOCKOUTS)"
+	fi
+	echo "diagnostic levels: $LEVELS"
+	sed 's/^/    /' "$OUT/debuglog-on.txt"
+	[ "$LEVELS" = confirmed ] || echo "    NOTE: without confirmed levels a '-' below means only that the line was not logged"
+	echo
+	echo "## per $UNIT (ids = identifies with an 'image quality' line; ranges over the identifies of the $UNIT)"
+	cat "$OUT/table.txt"
+	echo
+	echo "## totals"
+	echo "identifies below the quality threshold: $(awk '{ for (i = 1; i < NF; i++) if ($i == "quality" && $(i - 1) == "thr:") s += $(i + 1) } END { print s + 0 }' "$OUT/table.txt")"
+	echo "identifies below the area threshold:    $(awk '{ for (i = 4; i < NF; i++) if ($i == "area" && $(i - 2) == "quality" && $(i - 3) == "thr:") s += $(i + 1) } END { print s + 0 }' "$OUT/table.txt")"
+	echo "template saves seen: $(awk '{ for (i = 1; i < NF - 1; i++) if ($i == "template" && $(i + 1) == "save") s += $(i + 2) } END { print s + 0 }' "$OUT/table.txt")   calibration saves seen: $(awk '{ for (i = 1; i < NF - 1; i++) if ($i == "calibration" && $(i + 1) == "save") s += $(i + 2) } END { print s + 0 }' "$OUT/table.txt")"
+	echo
+	echo "## stores (names, sizes, mtimes): ff_calibration files before $CAL_B, after $CAL_A"
+	echo "appeared or changed during the run:"
+	if command -v diff >/dev/null 2>&1; then
+		diff "$OUT/store-before.txt" "$OUT/store-after.txt" | grep '^[<>]' | sed 's/^</    before:/; s/^>/    after: /'
+	fi
+	echo "after the run:"
+	cat "$OUT/store-after.txt"
+	echo
+	echo "## calibration and stored-data lines of the HAL start"
+	grep -a -i -E 'calibration|efc data|use the created one|ensure_storage_path|Permission denied|ff_statistics' "$OUT/hal-start.log" | sed 's/^/    /' | head -40
+	echo
+	if [ $ACCEPT = 1 ]; then
+		echo "files: summary.txt acceptance.txt touches.txt attempts.txt table.txt attempt-NN.log attempt-NN.lines.txt auth-NN.txt series.log store-before.txt store-after.txt hal-start.log debuglog.txt lockouts.txt kmsg.raw steps.log"
+	else
+		echo "files: summary.txt table.txt results.txt touch-NN.log touch-NN.lines.txt auth-NN.txt store-before.txt store-after.txt hal-start.log debuglog.txt lockouts.txt kmsg.raw steps.log"
+	fi
+} >"$OUT/summary.txt"
+echo
+cat "$OUT/summary.txt"

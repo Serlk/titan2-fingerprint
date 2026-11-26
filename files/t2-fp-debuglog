@@ -1,0 +1,102 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+#
+# t2-fp-debuglog: switch the diagnostic log levels of the FocalTech HAL and TA on or off.
+#
+#   t2-fp-debuglog on | off | status [-n]
+#     on      install the override the HAL reads at its start (/data/vendor/focaltech/
+#             ff_config.json, from /usr/share/titan2-fingerprint/ff_config.json) and restart t2-fpd
+#     off     remove it (the HAL runs on its built-in settings) and restart t2-fpd
+#     status  say whether the override is installed and what the running HAL logged about it
+#     -n      do not restart the daemon: the change applies at its next start
+#
+# The override holds log levels only (framework and algorithm: debug, firmware: info, the
+# algorithm's and the TA's own log lines on). It changes no algorithm setting, and it keeps
+# the three switches that would log sensor data or images (enable_logcat_spi_data,
+# enable_logcat_more_data, enable_dump_diag_data) off: those are biometric data. "on"
+# refuses a source file that turns one of them on.
+#
+# The HAL reads its configuration once, when it is opened, so a change needs a daemon
+# restart: one close and re-open of the HAL session (the sensor is off for a second).
+# The HAL is not chrooted: the path is the real /data/vendor/focaltech. If the vendor root
+# has a directory of that name too, the file goes there as well (harmless where unread).
+set -u
+SRC=${T2_DL_SRC:-/usr/share/titan2-fingerprint/ff_config.json}
+DST=${T2_DL_DST:-/data/vendor/focaltech/ff_config.json}
+ROOT=${T2_VENDOR_ROOT:-/var/lib/titan2-vendor}
+LOG=${T2_DL_LOG:-/var/log/t2-fpd.log}
+SVC=${T2_DL_SVC:-rc-service}
+T2FP=${T2_DL_T2FP:-/usr/bin/t2-fp}
+FPUID=1000
+
+die() { echo "t2-fp-debuglog: $*" >&2; exit 1; }
+cmd=${1:-status}
+RESTART=1
+[ "${2:-}" = -n ] && RESTART=0
+# the copy inside the vendor root, when that is another directory than the real one
+alt() {
+	a=$ROOT/data/vendor/focaltech
+	[ -d "$a" ] && [ ! "$a" -ef "$(dirname "$DST")" ] && echo "$a/ff_config.json"
+}
+restart() {
+	[ $RESTART = 1 ] || { echo "not restarting t2-fpd (-n): applies at its next start"; return 0; }
+	L0=$(wc -c <"$LOG" 2>/dev/null || echo 0)
+	$SVC t2-fpd restart >/dev/null 2>&1 || die "rc-service t2-fpd restart failed"
+	i=0
+	while [ $i -lt 90 ]; do
+		"$T2FP" status >/dev/null 2>&1 && break
+		sleep 1; i=$((i + 1))
+	done
+	[ $i -lt 90 ] || die "t2-fpd did not come back within 90 s (t2-fp status, $LOG)"
+	report "$L0"
+}
+# what the HAL said about its configuration since log offset $1
+report() {
+	seg=$(tail -c +$(($1 + 1)) "$LOG" 2>/dev/null)
+	if echo "$seg" | grep -a -q "ff_config.json') = "; then
+		echo "HAL: override not read: $(echo "$seg" | grep -a "ff_config.json') = " | head -1 | sed 's/^.*fopen/fopen/')"
+	else
+		echo "HAL: no failed open of ff_config.json in this start"
+	fi
+	echo "$seg" | grep -a -E 'diagnosis\.(framework|algorithm|firmware)_log_level|diagnosis\.enable_(algorithm_log|trustlet_native_log|logcat_spi_data|logcat_more_data|dump_diag_data)' |
+		sed 's/^.*diagnosis\./HAL: diagnosis./' | sort -u
+	if echo "$seg" | grep -a -E 'diagnosis\.enable_(logcat_spi_data|logcat_more_data|dump_diag_data) *: *(true|on|1)' >/dev/null; then
+		echo "WARNING: the HAL reports a sensor-data dump switch as ON: run 't2-fp-debuglog off' and check $DST"
+	fi
+}
+
+case $cmd in
+on)
+	[ "$(id -u)" = 0 ] || die "run as root"
+	[ -r "$SRC" ] || die "no $SRC"
+	grep -E '"enable_(logcat_spi_data|logcat_more_data|dump_diag_data)"[[:space:]]*:[[:space:]]*true' "$SRC" >/dev/null &&
+		die "$SRC turns on a sensor-data dump switch: refused"
+	for f in "$DST" $(alt); do
+		mkdir -p "$(dirname "$f")" && install -m 0644 -o $FPUID -g $FPUID "$SRC" "$f" || die "cannot write $f"
+		echo "installed $f"
+	done
+	restart
+	;;
+off)
+	[ "$(id -u)" = 0 ] || die "run as root"
+	for f in "$DST" $(alt); do
+		if [ -e "$f" ]; then rm -f "$f" && echo "removed $f"; fi
+	done
+	restart
+	;;
+status)
+	if [ -e "$DST" ]; then
+		if cmp -s "$DST" "$SRC"; then echo "override installed: $DST (the packaged diagnostic levels)"
+		else echo "override installed: $DST (differs from $SRC)"; fi
+	else
+		echo "no override: $DST absent (built-in settings)"
+	fi
+	# the last start in the log
+	L0=$(grep -a -b 'comm android.hardwar' "$LOG" 2>/dev/null | tail -1 | cut -d: -f1)
+	[ -n "$L0" ] && report "$L0" || echo "no daemon start in $LOG"
+	;;
+*)
+	sed -n '5,25p' "$0"; exit 2
+	;;
+esac
