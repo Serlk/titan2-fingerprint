@@ -13,5 +13,7 @@ void fake_hal_touch(const char *kind);
 void fake_hal_auto(int on);
 /* the template a "good" touch matches during authenticate (0 = the first) */
 void fake_hal_expect(uint32_t fid);
+/* T2_FAKE_LOCKOUT: send the lockout message before the verdict that caused it */
+void fake_hal_lockout_first(int on);
 
 #endif

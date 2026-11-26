@@ -7,6 +7,15 @@
 # "android.hardwar" (the TEE's client identity), and serves t2-fprintd over
 # /run/t2-fpd/hal.sock. supervise-daemon restarts it when it exits — it does so
 # on purpose (code 75) when the HAL is lost, because a HAL can never be unloaded.
+#
+# One HAL session per boot: the daemon opens the HAL once and keeps it open;
+# stopping the service is the only thing that closes it (the sensor loses
+# power). A daemon that starts again waits before it re-opens the HAL: 1 s of
+# sensor-off time after "rc-service t2-fpd stop/restart", 30 s after a crash or
+# a lost HAL, and after 3 such automatic re-opens in one boot it keeps the HAL
+# closed and answers "unavailable" until the reboot (t2-fpd -w/-W/-M, see
+# conf.d). So "start" returns at once, but the socket appears only after the
+# gap; "t2-fp status" tells.
 description="Titan 2 fingerprint HAL daemon"
 
 : "${T2_VENDOR_ROOT:=/var/lib/titan2-vendor}"
@@ -19,6 +28,8 @@ supervisor=supervise-daemon
 command=/usr/bin/t2-fpd
 command_args="-r $T2_VENDOR_ROOT -u $T2_FPD_USER -g $T2_FPD_GROUP -x $T2_FPD_GROUPS $T2_FPD_ARGS"
 respawn_delay=3
+# time to cancel the operation and close the HAL before the supervisor kills
+retry="TERM/20/KILL/5"
 respawn_max=10
 respawn_period=300
 output_log=/var/log/t2-fpd.log

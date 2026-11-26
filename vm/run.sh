@@ -41,7 +41,8 @@ export T2_VENDOR_ROOT=$SHARE/vendor-root
 export BIONIC_LOG_LEVEL=${BIONIC_LOG_LEVEL:-2}
 dmesg -C 2>/dev/null || true
 set +e
-timeout ${T2_FP_TIMEOUT:-120} $W/t2-fp "$@"
+# -B: the stand-alone bring-up mode (the HAL in this process, no t2-fpd)
+timeout ${T2_FP_TIMEOUT:-120} $W/t2-fp -B "$@"
 echo "## t2-fp exit $?"
 echo "## dmesg"
 dmesg | grep -E 'tkcore|focaltech|t2-fp' | tail -60

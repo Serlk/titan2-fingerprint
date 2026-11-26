@@ -62,6 +62,7 @@ dbus-daemon --system --fork || exit 1
 echo "## daemons"
 D=$W/state
 mkdir -p $D/data $D/gk /run/t2-fpd $D/lib
+rm -f /run/t2-fpd/state	# a fresh "boot": no re-open gap from an earlier run
 chown -R 1000:1000 $D/data $D/gk /run/t2-fpd
 : >$D/screen && chown 1000 $D/screen
 cat >$W/t2-fpd.conf <<EOF

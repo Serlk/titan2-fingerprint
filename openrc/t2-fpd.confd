@@ -9,4 +9,21 @@
 #T2_FPD_GROUPS=input
 # extra arguments, e.g. "-F" (simulated HAL, tests), "-P ''" (no t2-powerd:
 # screen assumed on), "-T 600" (longest enrollment unlock, seconds)
+# Re-opening the HAL within one boot: "-w SEC" sensor-off time after an
+# operator's stop/restart (default 1), "-W SEC" after a crash or a lost HAL
+# (default 30), "-M N" how many such automatic re-opens per boot (default 3;
+# "-M 0" = never: unavailable until the next boot). The count and the last
+# state are in /run/t2-fpd/state.
+# Lockout: "-L SEC" length of a timed lockout when the HAL names none (30);
+# "-K N" also hands the gatekeeper token of a verified PIN to the HAL through
+# reserved[N] of its device (reset_lockout). Leave -K out until the entry is
+# confirmed for this HAL: the start log lists which entries exist.
+# "-Q N" failed touches since the last match at which the PIN is required
+# (15, at most 19: the HAL locks for good at 20). The PIN (t2-fp pin verify)
+# then restarts the HAL process, which clears the HAL's count; a timed lockout
+# (every 5 failures, 30 s) is held until the HAL clears it, never shortened.
+# Authentication session (one authenticate() for all touches): "-a SEC" its
+# time limit when the client names none (30; t2-fp passes -t, t2-fprintd 0 =
+# until VerifyStop/Release); "-O 0" no cancel + authenticate() again on screen
+# off (default 1), "-o MS" the pause between the two (40).
 #T2_FPD_ARGS=

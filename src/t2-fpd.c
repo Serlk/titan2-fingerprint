@@ -15,9 +15,79 @@
  * reports HW_UNAVAILABLE or keeps failing, and supervise-daemon restarts it,
  * while the front end keeps the bus name and reconnects.
  *
+ * One HAL session per boot is the rule. The HAL is opened once (INIT_DRIVER,
+ * power-up, TA, set_active_group) and stays open: every enroll, authenticate,
+ * remove and enumerate runs inside that session and ends with cancel, never
+ * with a close. Screen and suspend events change nothing about the power; the
+ * panel state only goes to the driver's "screen" attribute.
+ *
+ * The HAL is closed (FREE_DRIVER: the sensor loses power) in one case only:
+ * the daemon stops. SIGTERM/SIGINT cancel the operation, close both HALs and
+ * leave "closed-manual" in the state file; an exit for a lost HAL closes too
+ * and leaves "closed-lost". A daemon that starts again does not open the HAL
+ * at once:
+ *   - after a stop by the operator it waits until the sensor supply has been
+ *     off for -w seconds (default 1);
+ *   - after anything else (lost HAL, crash, kill) it waits -W seconds (default
+ *     30), and it does so at most -M times per boot (default 3). Past that, or
+ *     with -M 0, it does not open the HAL again: it serves the socket and
+ *     answers "err unavailable" until the next boot. A session left open by a
+ *     dead process is ended first with FREE_DRIVER on the control device.
+ * The off time is the driver's own figure (vdd_off_ms in its "status").
+ * An operation the HAL ends by itself with error 5 (canceled) is what a
+ * session with a failed sensor set-up looks like ("crc mismatch", "set chip
+ * vio ... fail" in the kernel log): it is logged once, counted, and the
+ * session is kept. The daemon never closes and re-opens the HAL in response.
+ *
+ * Lockout. The HAL's failure counter and
+ * lockout flag live in this process only: a new process starts at 0, nothing is
+ * kept in the TA. The HAL counts AUTHENTICATED fid 0 while it is not locked, a
+ * match while not locked sets the count to 0, authenticate()/cancel() change
+ * nothing. At every 5th failure it sends message type 7 (int at +8: 0 timed,
+ * u64 duration in ms at +0x10; 1 permanent, at 20; 2 cleared, when its 30 s
+ * timer runs out; the count stays). It never refuses authenticate() and keeps
+ * reporting while locked: holding the lock is the caller's job. The daemon:
+ *   - counts the same way (fails_since_match), and moves its count up to the
+ *     HAL's multiple of 5 when a lockout message comes;
+ *   - timed lockout: cancels the authentication ("ev lockout SEC", "ev error
+ *     7", "ev auth-end lockout SEC N"), ignores every HAL result until the
+ *     "cleared" message (or the duration plus 2 s; -L when none is given) and
+ *     refuses authentication meanwhile ("err lockout SEC"). It never restarts
+ *     the HAL to shorten it;
+ *   - at -Q (default 15) failures since the last match, or on a permanent
+ *     message, it stops authenticating and requires the PIN ("ev lockout-pin",
+ *     "err lockout-pin", status lockout_kind=pin), so that the HAL never
+ *     reaches 20;
+ *   - a PIN verified for this purpose ("unlock ... reset", i.e. t2-fp pin
+ *     verify, t2-fprintd ResetLockout) with failures counted or a lockout on:
+ *     the daemon answers "ok TTL restart", closes the HAL and executes itself
+ *     again. The fresh process has a fresh HAL with the count at 0 (the
+ *     operator re-open gap -w applies). -K (the HAL's reset_lockout with the
+ *     gatekeeper token) stays off: its token check is not served by our stack.
+ * A timed lockout or the PIN requirement is kept in "lockout" next to the
+ * state file, so that a daemon restarted for any other reason (crash,
+ * operator) keeps it although its new HAL starts at 0.
+ *
+ * Authentication session. One "auth" request is one
+ * authenticate() call. The HAL runs its own rescans within a touch and reports
+ * each touch once: ACQUIRED, then AUTHENTICATED (fid 0 = no match), or ACQUIRED
+ * alone (moved too fast, not a finger: not a failed attempt). The session stays
+ * open after a touch without a match; the daemon never calls authenticate()
+ * again and never cancels between touches. Every touch is reported to the
+ * owner as "ev touch N RESULT ACQ FID" (RESULT match | fail | retry), and the
+ * session ends, once, with "ev auth-end REASON VALUE TOUCHES" on:
+ *   match FID | timeout 0 (the request's own limit, -a) | cancel 0 |
+ *   lockout SEC | lockout-pin 0 | error CODE.
+ * A touch whose ACQUIRED has no AUTHENTICATED within 300 ms is the "retry" kind.
+ * Screen off while a session runs: the daemon cancels, reports the panel state
+ * to the driver and calls authenticate() again after -o ms (default 40)
+ * ("ev auth-restart screen-off"); -O 0 turns that off. The session's touch count, owner and time limit carry over.
+ *
  *   t2-fpd [-F] [-r root] [-l fp-hal] [-G gk-hal] [-d datadir-fmt] [-k keydir]
  *          [-s socket] [-P powerd-socket|''] [-S screen-sysfs|''] [-n comm]
  *          [-u uid] [-g gid] [-x groups] [-A uid] [-T token-ttl-max] [-D]
+ *          [-w sec] [-W sec] [-M count] [-Y driver-status|''] [-f control-device]
+ *          [-R state-file] [-L sec] [-K slot] [-Q fails] [-a sec] [-O 0|1] [-o ms]
  *   -F   simulated HAL (fake_hal.c) for D-Bus/PAM tests without the TEE
  *   -d   template store per group, printf format with the gid
  *        (default /data/vendor_de/%u/fpdata, as Android's /data/vendor_de/<user>/fpdata)
@@ -27,24 +97,54 @@
  *   -u/-g/-x  drop to this uid/gid/supplementary groups (names or numbers)
  *        when started as root (defaults 1000/1000/input)
  *   -A   also accept clients with this uid (default: root only)
+ *   -w/-W/-M  the re-open rules above; -Y the driver's status file ('' = none:
+ *        the gaps are then counted from the daemon's start), -f the control
+ *        device for the FREE_DRIVER of a stale session, -R the state file
+ *        (default: "state" next to the socket; in /run, so per boot)
+ *   -L   length of a timed lockout when the HAL's message gives none (30)
+ *   -K   index 0..3 of the HAL device's reserved[] entry to call as
+ *        int reset_lockout(dev, const hw_auth_token_t *) after a verified PIN,
+ *        before the restart. Leave it off: the HAL's TA wants a token our stack
+ *        cannot sign. The non-NULL entries are logged at start.
+ *   -Q   failed touches since the last match at which the PIN is required
+ *        (default 15, at most 19: the HAL's permanent lockout comes at 20)
+ *   -a   time limit of an authentication session when the request names none
+ *        (default 30 s; 0 = until cancelled)
+ *   -O/-o  restart a running authentication on screen off (default 1), after ms (40)
  *
  * Socket protocol (lines; replies "ok ..." / "err CODE text", events "ev ..."
  * go to the client that started the running operation):
- *   status                       ok mode=real|fake group=G screen=0|1 op=none|enroll|auth
+ *   status                       ok mode=real|fake|unavailable group=G screen=0|1
+ *                                op=none|enroll|auth session=N since=SEC reopens=N
+ *                                unasked_cancel=N lockout=SEC lockouts=N fails=N
+ *                                matches=N lockout_kind=none|timed|pin
+ *                                fails_since_match=N pin_at=N hal_permanent=0|1
+ *                                touches=N touch_matches=N touch_fails=N touch_retries=N
+ *                                screen_restarts=N [reason=...]
+ *                                (lockout: seconds left, 0 = none, -1 = PIN required)
  *   enumerate GID                ok complete|timeout FID...
  *   remove GID FID               ok | err (FID 0 = the whole group)
  *   enroll GID TIMEOUT token|unsigned|auto   ok, then ev acquired/enrolling/error
- *   auth GID [FID]               ok, then ev acquired/authenticated/error (FID: -F hint)
+ *   auth GID [FID [TIMEOUT]]     ok, then per touch ev acquired/authenticated and ev touch,
+ *                                at the end ev auth-end (FID: -F hint; TIMEOUT seconds,
+ *                                0 = until cancelled, default -a); err lockout SEC |
+ *                                err lockout-pin while locked out
  *   cancel                       ok
  *   pin-set GID HEXCUR|- HEXNEW  pin-clear GID   pin-state GID (ok pin=0|1 unlocked=SEC)
- *   unlock GID HEXPIN TTL        gatekeeper verify against a fresh pre_enroll challenge,
+ *   unlock GID HEXPIN TTL [reset]  gatekeeper verify against a fresh pre_enroll challenge,
  *                                token kept in memory only, TTL seconds: err wrong-pin |
- *                                throttled MS | no-pin
+ *                                throttled MS | no-pin. "reset": the PIN ends the lockout
+ *                                state; "ok TTL restart" = the HAL process starts again
  *   lock GID                     drop the token (post_enroll)
  *   screen 0|1                   panel state from another source
  *   fake-touch good|bad|partial|FID   fake-auto 0|1   (-F only)
- * Events: ev acquired INFO | ev enrolling GID FID REMAINING | ev authenticated GID FID |
- *         ev error CODE | ev removed GID FID REMAINING
+ *   fake-lockout [KIND [MS]]     a type-7 message as the HAL sends it (-F only)
+ *   fake-lockout-first 0|1       the simulated HAL sends it before the verdict (-F only)
+ * Events: ev lockout SEC | ev lockout-pin (the running authentication was
+ *         stopped; ev error 7 and ev auth-end follow) |
+ *         ev acquired INFO | ev enrolling GID FID REMAINING | ev authenticated GID FID |
+ *         ev touch N match|fail|retry ACQ FID | ev auth-end REASON VALUE TOUCHES |
+ *         ev auth-restart screen-off | ev error CODE | ev removed GID FID REMAINING
  *
  * Copyright (c) 2026 serlk <22211586+Serlk@users.noreply.github.com>
  */
@@ -65,6 +165,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -81,7 +182,14 @@ static struct {
 	const char *root, *lib, *gklib, *datadir, *hdir, *sock, *powerd, *screen, *comm;
 	const char *uid, *gid, *groups;
 	int fake, diag, allow_uid, ttl_max;
+	const char *drv_status, *ctl_dev, *state;
+	int gap_manual, gap_auto, auto_max;
+	int lockout_sec, reset_slot, pin_at, auth_timeout, screen_restart, restart_ms;
 } cfg = {
+	.lockout_sec = 30, .reset_slot = -1, .pin_at = 15, .auth_timeout = 30,
+	.screen_restart = 1, .restart_ms = 40,
+	.drv_status = "/sys/class/misc/focaltech_fp/status", .ctl_dev = "/dev/focaltech_fp",
+	.gap_manual = 1, .gap_auto = 30, .auto_max = 3,
 	.root = T2_DEFAULT_ROOT, .lib = T2_DEFAULT_FP_HAL, .gklib = T2_DEFAULT_GK_HAL,
 	.datadir = "/data/vendor_de/%u/fpdata", .hdir = T2_DEFAULT_KEYDIR,
 	.sock = "/run/t2-fpd/hal.sock", .powerd = "/run/t2-powerd.sock",
@@ -165,15 +273,227 @@ static struct {
 	time_t powerd_retry;
 	int failures;		/* consecutive failing HAL calls */
 	bool hal_lost;
+	int unasked_cancel;	/* error 5 from the HAL without a cancel of ours */
+	enum { LK_NONE, LK_TIMED, LK_PIN } lock;
+	uint64_t lock_until_ms;	/* LK_TIMED: the announced end (our own end 2 s later) */
+	int lockouts;		/* lockout messages of the HAL in this process */
+	int fails, matches;	/* authentication results of this process */
+	int fails_since_match;	/* the HAL's counter, mirrored */
+	bool hal_permanent;	/* the HAL sent its permanent lockout */
+	int ignored;		/* HAL results ignored during a lockout */
+	bool restart_pending;	/* a PIN reset: close the HAL and execute ourselves again */
+	struct {		/* the running authentication session */
+		unsigned gid;
+		int touches;
+		int pend_acq;	/* ACQUIRED of a touch still without a verdict, -1 none */
+		uint64_t pend_ms;
+		uint64_t deadline_ms;	/* 0 = none */
+	} au;
+	int t_touches, t_match, t_fail, t_retry;	/* touches since the daemon started */
+	int screen_restarts;
+	int reopens;		/* automatic re-opens this boot, this start included */
+	uint64_t opened_ms;	/* when this session was opened */
+	const char *unavailable;	/* why the HAL is not opened in this process */
 	struct {
 		bool valid;
 		unsigned gid;
 		hw_auth_token_t hat;
 		uint64_t expires_ms;
 	} tok;
-} st = { .owner = -1, .cur_gid = -1, .screen_on = true, .powerd_fd = -1 };
+} st = { .owner = -1, .cur_gid = -1, .screen_on = true, .powerd_fd = -1, .au.pend_acq = -1 };
 
 #define LOG(...) do { printf("t2-fpd: " __VA_ARGS__); putchar('\n'); } while (0)
+
+/* ---- the one session per boot: state file, driver status, re-open gap ---- */
+
+static volatile sig_atomic_t term_requested;
+static char state_path[256];
+
+/* FF_IOC_FREE_DRIVER of our control driver (drivers/input/misc/focaltech_fp.h) */
+#define T2_FF_IOC_FREE_DRIVER _IO('f', 0x01)
+
+static void on_term(int sig)
+{
+	char c = 2;
+
+	(void)sig;
+	term_requested = 1;
+	if (wake_pipe[1] >= 0 && write(wake_pipe[1], &c, 1) < 0) {
+		/* the poll timeout notices the flag */
+	}
+}
+
+/* state file: "open N" | "closed-manual N" | "closed-lost N", N = automatic re-opens so far */
+static void state_write(const char *what)
+{
+	FILE *f = fopen(state_path, "w");
+
+	if (!f) {
+		LOG("cannot write %s: %s", state_path, strerror(errno));
+		return;
+	}
+	fprintf(f, "%s %d\n", what, st.reopens);
+	fclose(f);
+}
+
+static int state_read(char *what, size_t len, int *reopens)
+{
+	FILE *f = fopen(state_path, "r");
+	char fmt[32];
+	int n;
+
+	*reopens = 0;
+	if (!f)
+		return -1;
+	snprintf(fmt, sizeof(fmt), "%%%zus %%d", len - 1);
+	n = fscanf(f, fmt, what, reopens);
+	fclose(f);
+	return n >= 1 ? 0 : -1;
+}
+
+/* one field of the driver's status ("key value" pairs); 0 = found */
+static int drv_field(const char *key, long long *val)
+{
+	char buf[2048], *tok, *save = NULL;
+	FILE *f;
+	size_t n;
+
+	if (!cfg.drv_status[0] || !(f = fopen(cfg.drv_status, "r")))
+		return -1;
+	n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = 0;
+	for (tok = strtok_r(buf, " \n", &save); tok; tok = strtok_r(NULL, " \n", &save))
+		if (!strcmp(tok, key)) {
+			tok = strtok_r(NULL, " \n", &save);
+			if (!tok)
+				return -1;
+			*val = strtoll(tok, NULL, 0);
+			return 0;
+		}
+	return -1;
+}
+
+/* a session a dead process left open: end it, so that the off time starts now */
+static void free_stale_session(void)
+{
+	int fd = open(cfg.ctl_dev, O_RDWR | O_CLOEXEC);
+	int rc;
+
+	if (fd < 0) {
+		LOG("stale session: cannot open %s: %s", cfg.ctl_dev, strerror(errno));
+		return;
+	}
+	rc = ioctl(fd, T2_FF_IOC_FREE_DRIVER);
+	LOG("stale session of a dead process ended: FREE_DRIVER = %d%s%s", rc, rc ? " " : "",
+	    rc ? strerror(errno) : "");
+	close(fd);
+}
+
+/*
+ * Decide whether, and when, this process may open the HAL. Returns 0 to go on
+ * (after waiting out the gap), 1 when the HAL stays closed until the next boot
+ * (st.unavailable says why), -1 when a stop request arrived while waiting.
+ */
+static int reopen_gate(void)
+{
+	char prev[32] = "";
+	long long inited = 0, off_ms = -1;
+	uint64_t t0 = t2_now_ms();
+	bool first, manual;
+	int gap, said = 0;
+
+	long long power = 0;
+	bool have_drv;
+
+	first = state_read(prev, sizeof(prev), &st.reopens) < 0;
+	have_drv = drv_field("inited", &inited) == 0;
+	if (have_drv && inited) {
+		free_stale_session();
+		first = false;
+		prev[0] = 0;
+	} else if (have_drv && !first && drv_field("power", &power) == 0 && !power &&
+		   drv_field("vdd_off_ms", &off_ms) == 0 && off_ms < 0) {
+		/*
+		 * No session in the driver, the supply off and never switched off
+		 * by it: the sensor has not been powered since the driver loaded.
+		 * Whatever ended the previous process (state '%s'), it did so
+		 * before the HAL opened the device. There is nothing to let
+		 * discharge and nothing was re-opened.
+		 */
+		LOG("previous process left '%s', but the sensor was never powered: opening without a gap, not counted as a re-open",
+		    prev);
+		state_write("open");
+		return 0;
+	}
+	if (first) {
+		LOG("first HAL session of this boot");
+		state_write("open");
+		return 0;
+	}
+	manual = !strcmp(prev, "closed-manual");
+	if (!manual) {
+		st.reopens++;
+		if (st.reopens > cfg.auto_max) {
+			st.unavailable = cfg.auto_max ? "too many automatic re-opens in this boot" :
+					 "automatic re-open is disabled";
+			LOG("previous session ended with '%s': %s (%d allowed): the HAL stays closed until the next boot",
+			    prev[0] ? prev : "no clean close", st.unavailable, cfg.auto_max);
+			state_write("closed-lost");
+			return 1;
+		}
+	}
+	gap = manual ? cfg.gap_manual : cfg.gap_auto;
+	LOG("previous session ended with '%s': %s re-open, the sensor stays off for %d s first (automatic re-open %d of %d)",
+	    prev[0] ? prev : "no clean close", manual ? "operator" : "automatic", gap,
+	    st.reopens, cfg.auto_max);
+	for (;;) {
+		long long have;
+
+		if (term_requested)
+			return -1;
+		if (drv_field("vdd_off_ms", &off_ms) == 0 && off_ms >= 0)
+			have = off_ms;		/* the driver's own figure */
+		else
+			have = t2_now_ms() - t0;	/* no figure: count from our start */
+		if (have >= gap * 1000LL)
+			break;
+		if (!said++)
+			LOG("waiting: off for %lld ms of %d s", have, gap);
+		usleep(200 * 1000);
+	}
+	LOG("gap done (sensor off for %lld ms by the driver, -1 = no figure)", off_ms);
+	state_write("open");
+	return 0;
+}
+
+/* close both HALs (FREE_DRIVER); a HAL that hangs in close is left to the next start */
+static void hal_close_all(const char *state)
+{
+	int rc;
+
+	if (st.op != OP_NONE) {
+		rc = dev->cancel(dev);
+		LOG("cancel %s before the close = %d", op_names[st.op], rc);
+		if (st.unsigned_pending)
+			dev->post_enroll(dev);
+		st.op = OP_NONE;
+	}
+	if (st.tok.valid) {
+		dev->post_enroll(dev);
+		explicit_bzero(&st.tok.hat, sizeof(st.tok.hat));
+		st.tok.valid = false;
+	}
+	alarm(15);		/* default action: the process dies, the state file still says "open" */
+	rc = dev->common.close(&dev->common);
+	LOG("fingerprint HAL closed = %d (session ends: FREE_DRIVER, sensor off)", rc);
+	if (gk) {
+		rc = gk->common.close(&gk->common);
+		LOG("gatekeeper HAL closed = %d", rc);
+	}
+	alarm(0);
+	state_write(state);
+}
 
 static void csend(int ci, const char *fmt, ...)
 {
@@ -257,17 +577,297 @@ static int use_group(unsigned gid)
 	return 0;
 }
 
+/* the HAL's lockout message: not in hardware/fingerprint.h, the type number alone is known */
+#define T2_FP_MSG_LOCKOUT 7
+/* an ACQUIRED without an AUTHENTICATED this long after it ended its touch without a verdict */
+#define TOUCH_SETTLE_MS 300
+
+static char lock_path[300];
+/* a timed lockout ends with the HAL's "cleared"; without one, this long after its time */
+#define LOCK_GRACE_MS 2000
+
+static uint64_t boot_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_BOOTTIME, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* the lock state outlives this process (crash, operator restart): "pin" | "timed UNTIL" */
+static void lock_save(void)
+{
+	FILE *f;
+
+	if (st.lock == LK_NONE) {
+		unlink(lock_path);
+		return;
+	}
+	f = fopen(lock_path, "w");
+	if (!f) {
+		LOG("cannot write %s: %s", lock_path, strerror(errno));
+		return;
+	}
+	if (st.lock == LK_PIN) {
+		fprintf(f, "pin\n");
+	} else {
+		uint64_t now = t2_now_ms(), left = st.lock_until_ms > now ? st.lock_until_ms - now : 0;
+
+		fprintf(f, "timed %llu\n", (unsigned long long)(boot_ms() + left + LOCK_GRACE_MS));
+	}
+	fclose(f);
+}
+
+static void lock_load(void)
+{
+	char what[16] = "";
+	unsigned long long until = 0;
+	FILE *f = fopen(lock_path, "r");
+
+	if (!f)
+		return;
+	if (fscanf(f, "%15s %llu", what, &until) >= 1 && !strcmp(what, "pin")) {
+		st.lock = LK_PIN;
+		LOG("the PIN is still required (%s): a restart does not end it", lock_path);
+	} else if (!strcmp(what, "timed") && until > boot_ms()) {
+		uint64_t rem = until - boot_ms();
+
+		st.lock = LK_TIMED;
+		st.lock_until_ms = t2_now_ms() + (rem > LOCK_GRACE_MS ? rem - LOCK_GRACE_MS : 0);
+		LOG("a timed lockout of an earlier process goes on for %llu ms", until - boot_ms());
+	}
+	fclose(f);
+	if (st.lock == LK_NONE)
+		unlink(lock_path);
+}
+
+static int lockout_left(void)
+{
+	uint64_t now = t2_now_ms();
+
+	if (st.lock == LK_PIN)
+		return -1;
+	if (st.lock != LK_TIMED)
+		return 0;
+	if (now >= st.lock_until_ms + LOCK_GRACE_MS) {
+		LOG("timed lockout over by our own time (no \"cleared\" from the HAL)");
+		st.lock = LK_NONE;
+		lock_save();
+		return 0;
+	}
+	/* the announced time; at least 1 while the HAL's "cleared" is still to come */
+	return now >= st.lock_until_ms ? 1 : (st.lock_until_ms - now + 999) / 1000;
+}
+
+/* ---- the authentication session: one authenticate(), any number of touches ---- */
+
+static void auth_begin(int ci, unsigned gid, int timeout)
+{
+	st.op = OP_AUTH;
+	st.owner = ci;
+	st.au.gid = gid;
+	st.au.touches = 0;
+	st.au.pend_acq = -1;
+	st.au.deadline_ms = timeout > 0 ? t2_now_ms() + (uint64_t)timeout * 1000 : 0;
+}
+
+/* a touch that ended with an ACQUIRED alone: no verdict, not a failed attempt */
+static void touch_retry(int ci)
+{
+	int acq = st.au.pend_acq;
+
+	if (acq < 0)
+		return;
+	st.au.pend_acq = -1;
+	st.au.touches++;
+	st.t_touches++;
+	st.t_retry++;
+	LOG("touch %d: no verdict, acquired %d (%s) only: try again, not a failed attempt",
+	    st.au.touches, acq, t2_acq_name(acq));
+	csend(ci, "ev touch %d retry %d 0", st.au.touches, acq);
+}
+
+/* the touch's AUTHENTICATED: fid 0 is a failed attempt, the session stays open */
+static void touch_verdict(int ci, unsigned fid)
+{
+	int acq = st.au.pend_acq;
+
+	st.au.pend_acq = -1;
+	st.au.touches++;
+	st.t_touches++;
+	if (fid) {
+		st.t_match++;
+		LOG("touch %d: match fid %u (acquired %d)", st.au.touches, fid, acq);
+		csend(ci, "ev touch %d match %d %u", st.au.touches, acq, fid);
+	} else {
+		st.t_fail++;
+		LOG("touch %d: no match (acquired %d), %d failed since the last match: the session stays open, try again",
+		    st.au.touches, acq, st.fails_since_match);
+		csend(ci, "ev touch %d fail %d 0", st.au.touches, acq);
+	}
+}
+
+/* the end of the session, once; the caller has stopped the HAL operation already */
+static void auth_end(int ci, const char *reason, long value)
+{
+	touch_retry(ci);
+	LOG("authentication over: %s %ld after %d touch(es)", reason, value, st.au.touches);
+	csend(ci, "ev auth-end %s %ld %d", reason, value, st.au.touches);
+	st.au.deadline_ms = 0;
+}
+
+/* a lockout stops the running authentication */
+static void lock_stop_auth(const char *ev, const char *reason, long val)
+{
+	int ci = st.owner, rc;
+
+	if (st.op != OP_AUTH)
+		return;
+	rc = dev->cancel(dev);
+	LOG("cancel auth for the lockout = %d", rc);
+	st.cancel_pending++;
+	st.op = OP_NONE;
+	st.owner = -1;
+	csend(ci, "%s", ev);
+	csend(ci, "ev error %d", FINGERPRINT_ERROR_LOCKOUT);
+	auth_end(ci, reason, val);
+}
+
+/* no authentication until a PIN is verified: the HAL must never reach its 20 */
+static void lock_pin(const char *why)
+{
+	if (st.lock == LK_PIN)
+		return;
+	st.lock = LK_PIN;
+	lock_save();
+	LOG("PIN REQUIRED (%s): %d failed touches since the last match; no authentication until a PIN is verified (t2-fp pin verify), which restarts the HAL",
+	    why, st.fails_since_match);
+	lock_stop_auth("ev lockout-pin", "lockout-pin", 0);
+}
+
+/* the HAL's timed lockout: hold it, never shorten it */
+static void lock_timed(unsigned long long dur_ms, const char *how)
+{
+	int sec = cfg.lockout_sec;
+	char ev[32];
+
+	if (dur_ms >= 1000 && dur_ms <= 600000)
+		sec = (dur_ms + 999) / 1000;
+	if (st.fails_since_match >= cfg.pin_at) {
+		lock_pin(how);
+		return;
+	}
+	if (st.lock == LK_PIN) {
+		LOG("timed lockout (%s) while the PIN is required: the PIN stays required", how);
+		return;
+	}
+	st.lock = LK_TIMED;
+	/* the HAL's "cleared" message ends it; our own time only if that never comes */
+	st.lock_until_ms = t2_now_ms() + (uint64_t)sec * 1000;
+	lock_save();
+	LOG("timed lockout (%s): %d s, %d failed touches since the last match; HAL results are ignored until the HAL clears it",
+	    how, sec, st.fails_since_match);
+	snprintf(ev, sizeof(ev), "ev lockout %d", sec);
+	lock_stop_auth(ev, "lockout", sec);
+}
+
+/* message type 7, decoded as the HAL lays it out: int kind at +8, u64 ms at +0x10 */
+static void hal_lockout_msg(const fingerprint_msg_t *m)
+{
+	int32_t kind;
+	uint64_t dur;
+
+	memcpy(&kind, (const char *)m + 8, sizeof(kind));
+	memcpy(&dur, (const char *)m + 0x10, sizeof(dur));
+	st.lockouts++;
+	LOG("HAL lockout message #%d: kind %d (0 timed, 1 permanent, 2 cleared), duration %llu ms; our count %d",
+	    st.lockouts, kind, (unsigned long long)dur, st.fails_since_match);
+	switch (kind) {
+	case 0:
+		/* the HAL locks at a multiple of 5 of its count, the touch that did it included */
+		if (st.fails_since_match % 5)
+			st.fails_since_match += 5 - st.fails_since_match % 5;
+		lock_timed(dur, "the HAL's timed lockout");
+		break;
+	case 1:
+		st.hal_permanent = true;
+		if (st.fails_since_match < 20)
+			st.fails_since_match = 20;
+		lock_pin("the HAL's permanent lockout");
+		break;
+	case 2:
+		if (st.lock == LK_TIMED) {
+			st.lock = LK_NONE;
+			lock_save();
+			LOG("the HAL cleared its timed lockout: authentication allowed again (%d failed touches since the last match, %d results ignored)",
+			    st.fails_since_match, st.ignored);
+		} else {
+			LOG("the HAL cleared its lockout flag; %s", st.lock == LK_PIN ? "the PIN stays required" : "we were not locked");
+		}
+		break;
+	default:
+		LOG("unknown lockout kind %d: handled as timed", kind);
+		lock_timed(0, "an unknown lockout kind");
+	}
+}
+
+/* a PIN verified with "reset": the lockout state ends with a fresh HAL process */
+static bool lockout_reset(const hw_auth_token_t *hat)
+{
+	if (st.lock == LK_NONE && !st.fails_since_match) {
+		LOG("PIN verified: no failed touch counted and no lockout, the HAL is kept");
+		return false;
+	}
+	LOG("PIN verified: %d failed touches since the last match, lockout %s: restarting the HAL process clears the HAL's count",
+	    st.fails_since_match, st.lock == LK_PIN ? "pin" : st.lock == LK_TIMED ? "timed" : "none");
+	if (cfg.reset_slot >= 0 && !cfg.fake) {
+		int (*fn)(struct fingerprint_device *, const hw_auth_token_t *) = dev->reserved[cfg.reset_slot];
+
+		if (!fn) {
+			LOG("reset_lockout: reserved[%d] of the HAL device is empty", cfg.reset_slot);
+		} else {
+			int rc = fn(dev, hat);
+
+			LOG("reset_lockout through reserved[%d] = %d (the restart follows anyway)", cfg.reset_slot, rc);
+		}
+	}
+	st.restart_pending = true;
+	return true;
+}
+
 /* an asynchronous HAL message: update the operation, forward to its owner */
 static void dispatch(const fingerprint_msg_t *m)
 {
 	int ci = st.owner;
 
+	if ((int)m->type == T2_FP_MSG_LOCKOUT) {
+		hal_lockout_msg(m);
+		return;
+	}
+	/* while locked the HAL keeps reporting; none of it counts, none of it reaches a client */
+	if (st.lock != LK_NONE &&
+	    (m->type == FINGERPRINT_AUTHENTICATED || m->type == FINGERPRINT_ACQUIRED) &&
+	    st.op != OP_ENROLL) {
+		st.ignored++;
+		LOG("HAL result during the lockout ignored: %s %u", t2_msg_name(m->type),
+		    m->type == FINGERPRINT_AUTHENTICATED ? m->data.authenticated.finger.fid :
+		    (unsigned)m->data.acquired.acquired_info);
+		return;
+	}
 	switch (m->type) {
 	case FINGERPRINT_ERROR:
+		if (m->data.error == FINGERPRINT_ERROR_LOCKOUT) {
+			lock_timed(0, "error 7");
+			if (st.op == OP_NONE)
+				return;		/* the owner has been told */
+		}
 		if (m->data.error == FINGERPRINT_ERROR_CANCELED && st.cancel_pending > 0) {
 			st.cancel_pending--;
 			return;
 		}
+		if (m->data.error == FINGERPRINT_ERROR_CANCELED && !st.unasked_cancel++)
+			LOG("the HAL ended %s with error 5 (canceled) nobody asked for. If the kernel log shows 'crc mismatch' / 'set chip vio ... fail', the sensor did not come up in this session. The session is kept and not re-opened; further cases are only counted (status: unasked_cancel)",
+			    op_names[st.op]);
 		LOG("hal error %d (%s) during %s", m->data.error, t2_err_name(m->data.error),
 		    op_names[st.op]);
 		csend(ci, "ev error %d", m->data.error);
@@ -275,12 +875,20 @@ static void dispatch(const fingerprint_msg_t *m)
 			dev->post_enroll(dev);
 			st.unsigned_pending = false;
 		}
+		if (st.op == OP_AUTH)
+			auth_end(ci, "error", m->data.error);
 		st.op = OP_NONE;
 		st.owner = -1;
 		if (m->data.error == FINGERPRINT_ERROR_HW_UNAVAILABLE)
 			st.hal_lost = true;
 		break;
 	case FINGERPRINT_ACQUIRED:
+		if (st.op == OP_AUTH && m->data.acquired.acquired_info >= FINGERPRINT_ACQUIRED_GOOD &&
+		    m->data.acquired.acquired_info <= FINGERPRINT_ACQUIRED_TOO_FAST) {
+			touch_retry(ci);	/* the previous touch had no verdict */
+			st.au.pend_acq = m->data.acquired.acquired_info;
+			st.au.pend_ms = t2_now_ms();
+		}
 		csend(ci, "ev acquired %d", m->data.acquired.acquired_info);
 		break;
 	case FINGERPRINT_TEMPLATE_ENROLLING:
@@ -302,9 +910,23 @@ static void dispatch(const fingerprint_msg_t *m)
 		    m->data.authenticated.finger.fid);
 		csend(ci, "ev authenticated %u %u", m->data.authenticated.finger.gid,
 		      m->data.authenticated.finger.fid);
+		/* the HAL's count, mirrored: a match while not locked resets it */
 		if (m->data.authenticated.finger.fid) {
+			st.fails_since_match = 0;
+			st.matches++;
+		} else {
+			st.fails_since_match++;
+			st.fails++;
+		}
+		if (st.op == OP_AUTH)
+			touch_verdict(ci, m->data.authenticated.finger.fid);
+		if (m->data.authenticated.finger.fid) {
+			if (st.op == OP_AUTH)
+				auth_end(ci, "match", m->data.authenticated.finger.fid);
 			st.op = OP_NONE;	/* a match ends authenticate() */
 			st.owner = -1;
+		} else if (st.fails_since_match >= cfg.pin_at) {
+			lock_pin("the failed-touch limit -Q");
 		}
 		break;
 	case FINGERPRINT_TEMPLATE_REMOVED:
@@ -316,6 +938,41 @@ static void dispatch(const fingerprint_msg_t *m)
 	default:
 		LOG("hal message type %d ignored", m->type);
 	}
+}
+
+/* timers of the running session: a touch without a verdict, the session's time limit */
+static void auth_tick(void)
+{
+	uint64_t now = t2_now_ms();
+
+	if (st.op != OP_AUTH)
+		return;
+	if (st.au.pend_acq >= 0 && now - st.au.pend_ms >= TOUCH_SETTLE_MS)
+		touch_retry(st.owner);
+	if (st.au.deadline_ms && now >= st.au.deadline_ms) {
+		int ci = st.owner, rc = dev->cancel(dev);
+
+		LOG("authentication time limit reached: cancel = %d", rc);
+		st.cancel_pending++;
+		st.op = OP_NONE;
+		st.owner = -1;
+		auth_end(ci, "timeout", 0);
+	}
+}
+
+/* poll timeout of the main loop: no later than the next session timer */
+static int auth_poll_ms(void)
+{
+	uint64_t now = t2_now_ms();
+	int64_t ms = 1000;
+
+	if (st.op != OP_AUTH)
+		return ms;
+	if (st.au.pend_acq >= 0)
+		ms = (int64_t)(st.au.pend_ms + TOUCH_SETTLE_MS) - (int64_t)now;
+	if (st.au.deadline_ms && (int64_t)(st.au.deadline_ms - now) < ms)
+		ms = (int64_t)(st.au.deadline_ms - now);
+	return ms < 1 ? 1 : ms > 1000 ? 1000 : ms;
 }
 
 static void drain(void)
@@ -465,7 +1122,7 @@ static void cmd_enroll(int ci, unsigned gid, unsigned timeout, const char *mode)
 	csend(ci, "ok");
 }
 
-static void cmd_auth(int ci, unsigned gid)
+static void cmd_auth(int ci, unsigned gid, int timeout)
 {
 	int rc;
 
@@ -473,26 +1130,38 @@ static void cmd_auth(int ci, unsigned gid)
 		csend(ci, "err busy %s", op_names[st.op]);
 		return;
 	}
+	if (st.lock == LK_PIN || st.fails_since_match >= cfg.pin_at) {
+		csend(ci, "err lockout-pin %d failed touches since the last match: verify the PIN",
+		      st.fails_since_match);
+		return;
+	}
+	if (lockout_left()) {
+		csend(ci, "err lockout %d too many failed attempts: wait, or verify the PIN", lockout_left());
+		return;
+	}
 	if (use_group(gid)) {
 		csend(ci, "err hal set_active_group failed");
 		return;
 	}
 	rc = dev->authenticate(dev, 0, gid);
-	LOG("authenticate(gid %u) = %d", gid, rc);
+	LOG("authenticate(gid %u) = %d: one session for all touches until a match, cancel, %s or lockout",
+	    gid, rc, timeout > 0 ? "its time limit" : "(no time limit)");
 	hal_result(rc);
 	if (rc) {
 		csend(ci, "err hal authenticate %d", rc);
 		return;
 	}
-	st.op = OP_AUTH;
-	st.owner = ci;
+	auth_begin(ci, gid, timeout);
+	if (timeout > 0)
+		LOG("authentication time limit %d s", timeout);
 	csend(ci, "ok");
 }
 
 static void cmd_cancel(int ci)
 {
 	if (st.op != OP_NONE) {
-		int rc = dev->cancel(dev);
+		int rc = dev->cancel(dev), owner = st.owner;
+		enum op was = st.op;
 
 		LOG("cancel %s = %d", op_names[st.op], rc);
 		st.cancel_pending++;
@@ -502,11 +1171,49 @@ static void cmd_cancel(int ci)
 		}
 		st.op = OP_NONE;
 		st.owner = -1;
+		if (was == OP_AUTH)
+			auth_end(owner, "cancel", 0);
 	}
 	csend(ci, "ok");
 }
 
-static void cmd_unlock(int ci, unsigned gid, const char *hex, unsigned ttl)
+/*
+ * The panel state changed. With an authentication running and the panel going off: cancel,
+ * let the driver see the screen-off, and call authenticate() again a few tens of ms later. The session (owner, touches, time
+ * limit) goes on.
+ */
+static void screen_set(bool on, bool force)
+{
+	int rc, ci = st.owner;
+	bool changed = on != st.screen_on;
+
+	if (!changed && !force)
+		return;
+	st.screen_on = on;
+	if (on || !changed || st.op != OP_AUTH || !cfg.screen_restart) {
+		screen_report();
+		return;
+	}
+	rc = dev->cancel(dev);
+	st.cancel_pending++;
+	touch_retry(ci);
+	LOG("screen off during the authentication: cancel = %d", rc);
+	screen_report();
+	usleep(cfg.restart_ms * 1000);
+	rc = dev->authenticate(dev, 0, st.au.gid);
+	LOG("authenticate(gid %u) again after the screen-off = %d", st.au.gid, rc);
+	hal_result(rc);
+	if (rc) {
+		st.op = OP_NONE;
+		st.owner = -1;
+		auth_end(ci, "error", rc);
+		return;
+	}
+	st.screen_restarts++;
+	csend(ci, "ev auth-restart screen-off");
+}
+
+static void cmd_unlock(int ci, unsigned gid, const char *hex, unsigned ttl, bool reset)
 {
 	uint8_t pin[128];
 	uint64_t ch;
@@ -549,7 +1256,10 @@ static void cmd_unlock(int ci, unsigned gid, const char *hex, unsigned ttl)
 	st.tok.gid = gid;
 	st.tok.expires_ms = t2_now_ms() + (uint64_t)ttl * 1000;
 	LOG("enrollment unlocked for group %u, %u s", gid, ttl);
-	csend(ci, "ok %u", ttl);
+	if (reset && lockout_reset(&st.tok.hat))
+		csend(ci, "ok %u restart", ttl);
+	else
+		csend(ci, "ok %u", ttl);
 }
 
 static void cmd_pin_set(int ci, unsigned gid, const char *hcur, const char *hnew)
@@ -617,8 +1327,15 @@ static void handle_line(int ci, char *line)
 		return;
 #define A(i) strtoul(argv[i], NULL, 0)
 	if (!strcmp(argv[0], "status")) {
-		csend(ci, "ok mode=%s group=%ld screen=%d op=%s", cfg.fake ? "fake" : "real",
-		      st.cur_gid, st.screen_on, op_names[st.op]);
+		int left = lockout_left();
+
+		csend(ci, "ok mode=%s group=%ld screen=%d op=%s session=1 since=%llu reopens=%d unasked_cancel=%d lockout=%d lockouts=%d fails=%d matches=%d lockout_kind=%s fails_since_match=%d pin_at=%d hal_permanent=%d touches=%d touch_matches=%d touch_fails=%d touch_retries=%d screen_restarts=%d",
+		      cfg.fake ? "fake" : "real", st.cur_gid, st.screen_on, op_names[st.op],
+		      (unsigned long long)(st.opened_ms / 1000), st.reopens, st.unasked_cancel,
+		      left, st.lockouts, st.fails, st.matches,
+		      left < 0 ? "pin" : left ? "timed" : "none", st.fails_since_match, cfg.pin_at,
+		      st.hal_permanent, st.t_touches, st.t_match, st.t_fail, st.t_retry,
+		      st.screen_restarts);
 	} else if (!strcmp(argv[0], "enumerate") && argc == 2) {
 		cmd_enumerate(ci, A(1));
 	} else if (!strcmp(argv[0], "remove") && argc == 3) {
@@ -628,15 +1345,15 @@ static void handle_line(int ci, char *line)
 			cmd_remove(ci, A(1), A(2));
 	} else if (!strcmp(argv[0], "enroll") && argc == 4) {
 		cmd_enroll(ci, A(1), A(2), argv[3]);
-	} else if (!strcmp(argv[0], "auth") && (argc == 2 || argc == 3)) {
+	} else if (!strcmp(argv[0], "auth") && argc >= 2 && argc <= 4) {
 		/* the optional FID (the finger the user is asked for) only steers the fake HAL */
 		if (cfg.fake)
-			fake_hal_expect(argc == 3 ? A(2) : 0);
-		cmd_auth(ci, A(1));
+			fake_hal_expect(argc >= 3 ? A(2) : 0);
+		cmd_auth(ci, A(1), argc == 4 ? atoi(argv[3]) : cfg.auth_timeout);
 	} else if (!strcmp(argv[0], "cancel")) {
 		cmd_cancel(ci);
-	} else if (!strcmp(argv[0], "unlock") && argc == 4) {
-		cmd_unlock(ci, A(1), argv[2], A(3));
+	} else if (!strcmp(argv[0], "unlock") && (argc == 4 || argc == 5)) {
+		cmd_unlock(ci, A(1), argv[2], A(3), argc == 5 && !strcmp(argv[4], "reset"));
 		explicit_bzero(argv[2], strlen(argv[2]));
 	} else if (!strcmp(argv[0], "lock") && argc == 2) {
 		if (st.tok.valid && st.tok.gid == A(1))
@@ -651,11 +1368,22 @@ static void handle_line(int ci, char *line)
 	} else if (!strcmp(argv[0], "pin-state") && argc == 2) {
 		cmd_pin_state(ci, A(1));
 	} else if (!strcmp(argv[0], "screen") && argc == 2) {
-		st.screen_on = A(1) != 0;
-		screen_report();
+		screen_set(A(1) != 0, true);
 		csend(ci, "ok");
 	} else if (cfg.fake && !strcmp(argv[0], "fake-touch") && argc == 2) {
 		fake_hal_touch(argv[1]);
+		csend(ci, "ok");
+	} else if (cfg.fake && !strcmp(argv[0], "fake-lockout")) {
+		fingerprint_msg_t m = { .type = (fingerprint_msg_type_t)T2_FP_MSG_LOCKOUT };
+		int32_t kind = argc >= 2 ? atoi(argv[1]) : 0;
+		uint64_t dur = argc >= 3 ? strtoull(argv[2], NULL, 0) : 0;
+
+		memcpy((char *)&m + 8, &kind, sizeof(kind));
+		memcpy((char *)&m + 0x10, &dur, sizeof(dur));
+		dispatch(&m);
+		csend(ci, "ok");
+	} else if (cfg.fake && !strcmp(argv[0], "fake-lockout-first") && argc == 2) {
+		fake_hal_lockout_first(A(1) != 0);
 		csend(ci, "ok");
 	} else if (cfg.fake && !strcmp(argv[0], "fake-auto") && argc == 2) {
 		fake_hal_auto(A(1) != 0);
@@ -790,19 +1518,64 @@ static void powerd_read(void)
 	len += n;
 	while ((nl = memchr(buf, '\n', len))) {
 		*nl = 0;
-		if (!strcmp(buf, "event screen on") || !strcmp(buf, "event screen off")) {
-			bool on = !strcmp(buf, "event screen on");
-
-			if (on != st.screen_on) {
-				st.screen_on = on;
-				screen_report();
-			}
-		}
+		if (!strcmp(buf, "event screen on") || !strcmp(buf, "event screen off"))
+			screen_set(!strcmp(buf, "event screen on"), false);
 		len -= nl - buf + 1;
 		memmove(buf, nl + 1, len);
 	}
 	if (len >= sizeof(buf) - 1)
 		len = 0;
+}
+
+/*
+ * The HAL stays closed until the next boot: keep the socket, so that clients
+ * get an answer instead of a dead end, and do not exit (the supervisor would
+ * only start us again).
+ */
+static int serve_unavailable(int lfd)
+{
+	int i;
+
+	LOG("serving %s without a HAL: %s", cfg.sock, st.unavailable);
+	while (!term_requested) {
+		struct pollfd pf[MAX_CLIENTS + 1];
+		int map[MAX_CLIENTS + 1], n = 0;
+
+		pf[n].fd = lfd; pf[n].events = POLLIN; map[n++] = -1;
+		for (i = 0; i < MAX_CLIENTS; i++)
+			if (clients[i].fd >= 0) {
+				pf[n].fd = clients[i].fd; pf[n].events = POLLIN; map[n++] = i;
+			}
+		if (poll(pf, n, 1000) < 0 && errno != EINTR)
+			break;
+		for (i = 0; i < n; i++) {
+			struct client *c;
+			ssize_t r;
+
+			if (!pf[i].revents)
+				continue;
+			if (map[i] == -1) {
+				client_accept(lfd);
+				continue;
+			}
+			c = &clients[map[i]];
+			r = read(c->fd, c->buf, sizeof(c->buf) - 1);
+			if (r <= 0) {
+				close(c->fd);
+				c->fd = -1;
+				continue;
+			}
+			c->buf[r] = 0;
+			if (!strncmp(c->buf, "status", 6))
+				csend(map[i], "ok mode=unavailable group=-1 screen=%d op=none session=0 since=0 reopens=%d unasked_cancel=0 reason=%s",
+				      st.screen_on, st.reopens, "until-next-boot");
+			else
+				csend(map[i], "err unavailable the fingerprint HAL stays closed until the next boot: %s",
+				      st.unavailable);
+			explicit_bzero(c->buf, sizeof(c->buf));
+		}
+	}
+	return 0;
 }
 
 /* ---- startup ---- */
@@ -859,8 +1632,32 @@ static void usage(void)
 	fprintf(stderr,
 		"usage: t2-fpd [-F] [-r root] [-l fp-hal] [-G gk-hal] [-d datadir-fmt] [-k keydir]\n"
 		"              [-s socket] [-P powerd-socket] [-S screen-sysfs] [-n comm]\n"
-		"              [-u uid] [-g gid] [-x groups] [-A uid] [-T ttl-max] [-D]\n");
+		"              [-u uid] [-g gid] [-x groups] [-A uid] [-T ttl-max] [-D]\n"
+		"              [-w sec] [-W sec] [-M count] [-Y driver-status] [-f control-device]\n"
+		"              [-R state-file] [-L lockout-sec] [-K reset-slot] [-Q fails]\n"
+		"              [-a auth-timeout] [-O 0|1] [-o restart-ms]\n");
 	exit(2);
+}
+
+/*
+ * The PIN reset: the HAL's failure count lives in this process only, so the HAL is closed
+ * and this program executed again (same pid for the supervisor). The re-open gap of an
+ * operator's restart applies (-w).
+ */
+static char **saved_argv;
+
+static int restart_self(void)
+{
+	LOG("restarting the HAL process after the PIN: the fresh HAL starts with its failure count at 0");
+	st.lock = LK_NONE;
+	lock_save();
+	hal_close_all("closed-manual");
+	unlink(cfg.sock);
+	fflush(stdout);
+	fflush(stderr);
+	execv("/proc/self/exe", saved_argv);
+	LOG("exec of ourselves failed: %s; exiting for the supervisor", strerror(errno));
+	return EXIT_HAL_LOST;
 }
 
 int main(int argc, char **argv)
@@ -868,10 +1665,17 @@ int main(int argc, char **argv)
 	struct hw_device_t *hw = NULL;
 	int opt, lfd, i, rc;
 
+	/* getopt reorders argv: keep the original order for the restart */
+	saved_argv = calloc(argc + 1, sizeof(*saved_argv));
+	if (!saved_argv)
+		return 1;
+	for (i = 0; i < argc; i++)
+		saved_argv[i] = argv[i];
+
 	t2_prog = "t2-fpd";
 	if (getenv("T2_VENDOR_ROOT"))
 		cfg.root = getenv("T2_VENDOR_ROOT");
-	while ((opt = getopt(argc, argv, "Fr:l:G:d:k:s:P:S:n:u:g:x:A:T:Dh")) != -1) {
+	while ((opt = getopt(argc, argv, "Fr:l:G:d:k:s:P:S:n:u:g:x:A:T:Dw:W:M:Y:f:R:L:K:Q:a:O:o:h")) != -1) {
 		switch (opt) {
 		case 'F': cfg.fake = 1; break;
 		case 'r': cfg.root = optarg; break;
@@ -889,6 +1693,18 @@ int main(int argc, char **argv)
 		case 'A': cfg.allow_uid = atoi(optarg); break;
 		case 'T': cfg.ttl_max = atoi(optarg); break;
 		case 'D': cfg.diag = 1; break;
+		case 'w': cfg.gap_manual = atoi(optarg); break;
+		case 'W': cfg.gap_auto = atoi(optarg); break;
+		case 'M': cfg.auto_max = atoi(optarg); break;
+		case 'Y': cfg.drv_status = optarg; break;
+		case 'f': cfg.ctl_dev = optarg; break;
+		case 'R': cfg.state = optarg; break;
+		case 'L': cfg.lockout_sec = atoi(optarg); break;
+		case 'K': cfg.reset_slot = atoi(optarg); break;
+		case 'Q': cfg.pin_at = atoi(optarg); break;
+		case 'a': cfg.auth_timeout = atoi(optarg); break;
+		case 'O': cfg.screen_restart = atoi(optarg) != 0; break;
+		case 'o': cfg.restart_ms = atoi(optarg); break;
 		default: usage();
 		}
 	}
@@ -898,6 +1714,33 @@ int main(int argc, char **argv)
 	}
 	if (cfg.ttl_max < 10)
 		cfg.ttl_max = 10;
+	if (cfg.restart_ms < 0 || cfg.restart_ms > 1000)
+		cfg.restart_ms = 40;
+	if (cfg.pin_at < 1 || cfg.pin_at > 19) {
+		fprintf(stderr, "t2-fpd: -Q takes 1..19 (the HAL locks for good at 20)\n");
+		return 2;
+	}
+	if (cfg.reset_slot > 3) {
+		fprintf(stderr, "t2-fpd: -K takes 0..3\n");
+		return 2;
+	}
+	/* the simulated HAL has no driver behind it unless a status file is named */
+	if (cfg.fake && !strcmp(cfg.drv_status, "/sys/class/misc/focaltech_fp/status"))
+		cfg.drv_status = "";
+	if (cfg.state) {
+		snprintf(state_path, sizeof(state_path), "%s", cfg.state);
+	} else {
+		const char *slash = strrchr(cfg.sock, '/');
+
+		snprintf(state_path, sizeof(state_path), "%.*s/state",
+			 slash ? (int)(slash - cfg.sock) : 1, slash ? cfg.sock : ".");
+	}
+	{
+		const char *slash = strrchr(state_path, '/');
+
+		snprintf(lock_path, sizeof(lock_path), "%.*s/lockout",
+			 slash ? (int)(slash - state_path) : 1, slash ? state_path : ".");
+	}
 	drop_privileges();
 	if (!cfg.fake && t2_vendor_reexec(cfg.root, cfg.diag, argv))
 		return 1;
@@ -916,6 +1759,25 @@ int main(int argc, char **argv)
 	LOG("uid %d gid %d comm %s, %s HAL, root %s", (int)getuid(), (int)getgid(), cfg.comm,
 	    cfg.fake ? "simulated" : "real", cfg.root);
 	t2_mkdirs("/data/vendor/focaltech/dump", 0700);
+	{
+		struct sigaction sa = { .sa_handler = on_term };
+
+		sigaction(SIGTERM, &sa, NULL);
+		sigaction(SIGINT, &sa, NULL);
+	}
+	rc = reopen_gate();
+	if (rc < 0) {
+		LOG("stopped while waiting to re-open");
+		return 0;
+	}
+	if (rc > 0) {
+		lfd = listen_sock();
+		if (lfd < 0) {
+			LOG("cannot listen on %s: %s", cfg.sock, strerror(-lfd));
+			return 1;
+		}
+		return serve_unavailable(lfd);
+	}
 
 	if (cfg.fake) {
 		rc = fake_hal_open(&dev, &gk);
@@ -938,11 +1800,19 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
+	if (!cfg.fake)
+		LOG("HAL device entries past authenticate (reserved[0..3]): %s %s %s %s; reset_lockout: %s",
+		    dev->reserved[0] ? "set" : "null", dev->reserved[1] ? "set" : "null",
+		    dev->reserved[2] ? "set" : "null", dev->reserved[3] ? "set" : "null",
+		    cfg.reset_slot < 0 ? "not configured (-K)" : "configured");
 	rc = dev->set_notify(dev, notify);
 	if (rc)
 		LOG("set_notify: %d", rc);
-	if (use_group(0))
+	st.opened_ms = t2_now_ms();
+	if (use_group(0)) {
+		hal_close_all("closed-lost");
 		return EXIT_HAL_LOST;
+	}
 	LOG("authenticator id %#llx", (unsigned long long)dev->get_authenticator_id(dev));
 
 	lfd = listen_sock();
@@ -950,7 +1820,8 @@ int main(int argc, char **argv)
 		LOG("cannot listen on %s: %s", cfg.sock, strerror(-lfd));
 		return 1;
 	}
-	LOG("ready on %s", cfg.sock);
+	lock_load();
+	LOG("ready on %s (PIN required at %d failed touches since the last match)", cfg.sock, cfg.pin_at);
 
 	for (;;) {
 		struct pollfd pf[MAX_CLIENTS + 3];
@@ -966,7 +1837,7 @@ int main(int argc, char **argv)
 			if (clients[i].fd >= 0) {
 				pf[n].fd = clients[i].fd; pf[n].events = POLLIN; map[n++] = i;
 			}
-		if (poll(pf, n, 1000) < 0 && errno != EINTR)
+		if (poll(pf, n, auth_poll_ms()) < 0 && errno != EINTR)
 			break;
 		for (i = 0; i < n; i++) {
 			if (!pf[i].revents)
@@ -981,10 +1852,20 @@ int main(int argc, char **argv)
 				client_read(map[i]);
 		}
 		drain();
+		auth_tick();
 		if (st.tok.valid && t2_now_ms() >= st.tok.expires_ms && st.op != OP_ENROLL)
 			drop_token("expired");
+		if (st.restart_pending && !term_requested)
+			return restart_self();
+		if (term_requested) {
+			LOG("stop requested: closing the session");
+			hal_close_all("closed-manual");
+			unlink(cfg.sock);
+			return 0;
+		}
 		if (st.hal_lost) {
-			LOG("HAL lost: exiting (%d) for a restart", EXIT_HAL_LOST);
+			LOG("HAL lost: closing the session and exiting (%d)", EXIT_HAL_LOST);
+			hal_close_all("closed-lost");
 			return EXIT_HAL_LOST;
 		}
 	}
