@@ -1,0 +1,6 @@
+# /etc/pam.d/t2-lockscreen-fingerprint: the lock screen's fingerprint conversation, next to
+# the PIN one (titan2-fingerprint-pam). Only the finger: pam_fprintd -> fprintd D-Bus -> t2-fprintd ->
+# t2-fpd. Up to 3 failed touches per conversation, all in one sensor session; the sensor's own
+# lockout (30 s after every 5 failed touches, the PIN after 15) is not counted by faillock.
+auth	required	pam_fprintd.so max-tries=3 timeout=30
+account	include	base-account

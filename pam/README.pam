@@ -1,11 +1,84 @@
+PAM for a Titan 2 lock screen (subpackage titan2-fingerprint-pam)
+==================================================================
+
+One secret: the account password is the PIN. Only PAM checks it; the gatekeeper
+PIN of the fingerprint sensor follows it.
+
+/etc/pam.d/t2-lockscreen       the PIN conversation of a screen locker
+  - pam_faillock, one instance per step of the pause:
+    5 wrong -> 30 s, 10 -> 60 s, 15 -> 2 min, 20 -> 4 min, 25 -> 8 min, 30+ -> 15 min
+    (faillock cannot double by itself; each instance has its own tally directory
+    /var/lib/t2-lockscreen/faillock/1..6, the longest is checked first). Failures
+    count for a day unless a right PIN comes. Messages are faillock's ("The
+    account is locked due to N failed logins." / "(M minutes left to unlock)",
+    whole minutes); a locked PIN is not even asked for.
+  - only this service uses these directories: ssh, sudo, su and login count
+    nothing here, and a lock here does not lock them;
+  - /var/lib, not /run: a reboot does not end a pause (a reboot is faster than
+    the longer pauses). faillock runs as the user (the locker is a user process),
+    so the directories are 1733 (anyone creates, nobody lists or deletes another
+    user's file); the user can delete their own tally from a shell, which the
+    person at the locked screen does not have;
+  - pam_unix (inline, no nullok: an empty PIN never unlocks);
+  - pam_t2fp.so: after a right PIN, if the fingerprint sensor is locked out or
+    has failed touches counted, t2-fp-pam-helper calls t2-fprintd
+    ResetLockout(PIN) in the background (t2-fpd restarts its HAL; the unlock does
+    not wait). Nothing locked: the PIN is not used. A wrong or refused PIN never
+    reaches it. It returns PAM_IGNORE: it never fails an unlock.
+/etc/pam.d/t2-lockscreen-fingerprint   the parallel finger conversation:
+    auth required pam_fprintd.so max-tries=3 timeout=30 (no faillock: the sensor
+    has its own lockout, 30 s after every 5 failed touches, the PIN after 15).
+/etc/pam.d/passwd              the account password change (shadow's setuid passwd,
+    a settings application through the passwd service)
+  - pam_unix (inline, with base-password's options), then pam_t2fp.so: the new
+    password becomes the gatekeeper PIN (t2-fprintd SetUserPin). A failed change
+    never reaches it. Results as PAM messages:
+      "Fingerprint PIN set to the new password."           (no gatekeeper PIN yet)
+      "Fingerprint PIN changed with the password."         (gatekeeper PIN = old)
+      "The fingerprint PIN is the new password already."
+      "Fingerprint PIN replaced by the new password ..."   (root only, see below)
+      "The fingerprint PIN was not changed: ..."           (the password still is)
+  - as the user, a gatekeeper PIN that is not the old password stays as it is
+    (a hint says "As root: passwd USER"); as root (passwd USER, or the setuid
+    passwd itself: the helper runs with euid 0) it is replaced: cleared and set
+    anew, which gives gatekeeper a new user id. Enrolled fingers keep working
+    (authentication does not use gatekeeper; check once on the phone).
+  - passwords shorter than 4 characters are not synced (gatekeeper's minimum);
+    letters are synced like digits (the 4-12 digits rule is the UI's).
+  - settings applications: pam_chauthtok as an unprivileged process cannot write
+    /etc/shadow (pam_unix needs root); run /usr/bin/passwd (setuid) on a pty, as
+    GNOME Settings does, or a root helper. Not AccountsService SetPassword: it
+    bypasses PAM, so the gatekeeper PIN would not follow.
+
+pam_t2fp.so never puts a secret into argv or the environment: the helper gets
+the PIN (or old NUL new) on a pipe and wipes it after the D-Bus call.
+
+One-time migration of a phone whose gatekeeper PIN was set before (e.g. 1234):
+  1. choose the PIN (digits, at least 4);
+  2. as root:  T2_PIN=1234 t2-fp pin set NEWPIN     (the gatekeeper PIN, same user id)
+  3. as root:  passwd USER    -> NEWPIN twice        ("... is the new password already")
+  Without step 2, step 3 replaces the gatekeeper PIN (new gatekeeper user id).
+  Afterwards change it only through passwd (or a settings application that runs
+  it): both stay equal.
+  Check: T2_PIN=NEWPIN t2-fp pin verify; t2-fp auth with an enrolled finger.
+
+Other services
+--------------
+
 PAM with t2-fprintd (Titan 2). pam_fprintd.so comes from the Alpine package
 "fprintd-pam" (it only needs dbus + libbasu; do NOT install the full "fprintd"
 package's daemon — t2-fprintd owns net.reactivated.Fprint; fprintd's D-Bus
 activation file would start the libfprint daemon whenever t2-fprintd is down).
 
 Options of pam_fprintd: max-tries=N (default 3), timeout=SECONDS (default 30),
-debug. The sensor needs the panel on (t2-fpd reports the panel state from
-t2-powerd), so a locked phone first wakes the screen, then takes the finger.
+debug. max-tries counts failed touches: every "verify-no-match" is one try, and
+all tries of one PAM call run in one sensor authentication (t2-fprintd keeps it
+across pam_fprintd's VerifyStop/VerifyStart). After every 5 failed touches
+since the last match the sensor locks out for 30 s, and at 15 t2-fpd requires
+the PIN (t2-fp pin verify, or ResetLockout from the lock screen): pam_fprintd
+then fails with "unknown error". t2-fpd takes the panel state from t2-powerd;
+whether a touch with the panel off is recognized is not tested yet, so a locked
+phone first wakes the screen, then takes the finger.
 
 /etc/pam.d/sudo (finger first, password as fallback):
 
@@ -29,3 +102,6 @@ t2-fprintd lets every user verify their own fingers):
 
 Note for lockers: swaylock calls PAM only after Enter is pressed (an empty
 Enter, then the finger); check each locker's own behaviour before relying on it.
+
+A screen locker's side of this (which services to call, what to show, the
+lockout signal, PIN changes): docs/lock-screen.md.

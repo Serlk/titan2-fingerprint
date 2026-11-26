@@ -1,0 +1,39 @@
+# /etc/pam.d/t2-lockscreen: the lock screen PIN = the account password
+# (titan2-fingerprint-pam). A screen locker calls pam_start("t2-lockscreen", user, ...).
+#
+# 1. pam_faillock in steps: 5 wrong PINs -> 30 s, then each further
+#    5 doubles the pause up to 15 min (10 -> 60 s, 15 -> 2 min, 20 -> 4 min, 25 -> 8 min,
+#    30 and more -> 15 min). faillock has no doubling of its own, so there is one instance per
+#    step, each with its own tally directory; the longest lock is checked first and its message
+#    shown ("(N minutes left to unlock)", whole minutes). A right PIN resets every instance.
+#    Failures count for a day (fail_interval) unless a right PIN comes first.
+#    Only this service uses these directories: ssh, sudo, login and su do not count here.
+#    /var/lib (not /run): a reboot does not end a pause.
+# 2. pam_unix: the account password. Inline rather than "base-auth", because the result has to
+#    jump over the authfail lines (a substack cannot jump). No nullok: an account without a
+#    password cannot be unlocked with an empty PIN; the lock screen sets one first.
+# 3. pam_t2fp: the same PIN also ends the fingerprint sensor's lockout (in the background,
+#    only when the sensor is locked or has failed touches counted; it never fails the unlock).
+#    A PIN that faillock or pam_unix refused never reaches it.
+
+auth	requisite	pam_faillock.so preauth dir=/var/lib/t2-lockscreen/faillock/6 deny=30 unlock_time=900 fail_interval=86400
+auth	requisite	pam_faillock.so preauth dir=/var/lib/t2-lockscreen/faillock/5 deny=25 unlock_time=480 fail_interval=86400
+auth	requisite	pam_faillock.so preauth dir=/var/lib/t2-lockscreen/faillock/4 deny=20 unlock_time=240 fail_interval=86400
+auth	requisite	pam_faillock.so preauth dir=/var/lib/t2-lockscreen/faillock/3 deny=15 unlock_time=120 fail_interval=86400
+auth	requisite	pam_faillock.so preauth dir=/var/lib/t2-lockscreen/faillock/2 deny=10 unlock_time=60 fail_interval=86400
+auth	requisite	pam_faillock.so preauth dir=/var/lib/t2-lockscreen/faillock/1 deny=5 unlock_time=30 fail_interval=86400
+auth	[success=6 default=bad]	pam_unix.so
+auth	[default=bad]	pam_faillock.so authfail dir=/var/lib/t2-lockscreen/faillock/1 deny=5 unlock_time=30 fail_interval=86400
+auth	[default=bad]	pam_faillock.so authfail dir=/var/lib/t2-lockscreen/faillock/2 deny=10 unlock_time=60 fail_interval=86400
+auth	[default=bad]	pam_faillock.so authfail dir=/var/lib/t2-lockscreen/faillock/3 deny=15 unlock_time=120 fail_interval=86400
+auth	[default=bad]	pam_faillock.so authfail dir=/var/lib/t2-lockscreen/faillock/4 deny=20 unlock_time=240 fail_interval=86400
+auth	[default=bad]	pam_faillock.so authfail dir=/var/lib/t2-lockscreen/faillock/5 deny=25 unlock_time=480 fail_interval=86400
+auth	[default=die]	pam_faillock.so authfail dir=/var/lib/t2-lockscreen/faillock/6 deny=30 unlock_time=900 fail_interval=86400
+auth	required	pam_faillock.so authsucc dir=/var/lib/t2-lockscreen/faillock/1 deny=5 unlock_time=30 fail_interval=86400
+auth	required	pam_faillock.so authsucc dir=/var/lib/t2-lockscreen/faillock/2 deny=10 unlock_time=60 fail_interval=86400
+auth	required	pam_faillock.so authsucc dir=/var/lib/t2-lockscreen/faillock/3 deny=15 unlock_time=120 fail_interval=86400
+auth	required	pam_faillock.so authsucc dir=/var/lib/t2-lockscreen/faillock/4 deny=20 unlock_time=240 fail_interval=86400
+auth	required	pam_faillock.so authsucc dir=/var/lib/t2-lockscreen/faillock/5 deny=25 unlock_time=480 fail_interval=86400
+auth	required	pam_faillock.so authsucc dir=/var/lib/t2-lockscreen/faillock/6 deny=30 unlock_time=900 fail_interval=86400
+auth	optional	pam_t2fp.so
+account	include	base-account
