@@ -25,5 +25,11 @@
 # Authentication session (one authenticate() for all touches): "-a SEC" its
 # time limit when the client names none (30; t2-fp passes -t, t2-fprintd 0 =
 # until VerifyStop/Release); "-O 0" no cancel + authenticate() again on screen
-# off (default 1), "-o MS" the pause between the two (40).
+# off (default 1), "-o MS" the pause between the HAL taking the screen-off
+# event and the new authenticate() (20, only with "-X report").
+# Screen-off unlock: "-X hold" (the default) tells the HAL the panel is on for
+# as long as an authentication is armed and the real state when it ends. It is
+# required on the Titan 2: with "-X report" (the panel state at once) no touch
+# reached the HAL with the panel off; with hold the unlock with the screen off
+# works (verified on the phone, 26.11.2026). "-X report" stays for comparisons.
 #T2_FPD_ARGS=

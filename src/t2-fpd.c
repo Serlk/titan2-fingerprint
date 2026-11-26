@@ -80,8 +80,11 @@
  *   lockout SEC | lockout-pin 0 | error CODE.
  * A touch whose ACQUIRED has no AUTHENTICATED within 300 ms is the "retry" kind.
  * Screen off while a session runs: the daemon cancels, reports the panel state
- * to the driver and calls authenticate() again after -o ms (default 40)
- * ("ev auth-restart screen-off"); -O 0 turns that off. The session's touch count, owner and time limit carry over.
+ * to the driver, waits until the HAL has taken that event from the driver (its event bits
+ * are read; at most 300 ms) and -o ms more (default 20), then calls authenticate() again
+ * ("ev auth-restart screen-off"); -O 0 turns that off. This is the "-X report" mode; in the
+ * default "-X hold" mode the HAL keeps seeing the panel on while an authentication is armed.
+ * The session's touch count, owner and time limit carry over.
  *
  *   t2-fpd [-F] [-r root] [-l fp-hal] [-G gk-hal] [-d datadir-fmt] [-k keydir]
  *          [-s socket] [-P powerd-socket|''] [-S screen-sysfs|''] [-n comm]
@@ -110,7 +113,14 @@
  *        (default 15, at most 19: the HAL's permanent lockout comes at 20)
  *   -a   time limit of an authentication session when the request names none
  *        (default 30 s; 0 = until cancelled)
- *   -O/-o  restart a running authentication on screen off (default 1), after ms (40)
+ *   -O/-o  restart a running authentication on screen off (default 1), ms after the HAL
+ *        took the screen-off event (20)
+ *   -X   what the HAL is told about the panel while an authentication runs: "hold"
+ *        (default: "on" for as long as an authentication is armed, the real state again
+ *        when it ends; required for the screen-off unlock on the Titan 2, verified on the
+ *        phone on 26.11.2026) or "report" (the panel state at once: with it no touch
+ *        reached the HAL with the panel off on this phone);
+ *        "screen-mode report|hold" on the socket too
  *
  * Socket protocol (lines; replies "ok ..." / "err CODE text", events "ev ..."
  * go to the client that started the running operation):
@@ -119,6 +129,7 @@
  *                                unasked_cancel=N lockout=SEC lockouts=N fails=N
  *                                matches=N lockout_kind=none|timed|pin
  *                                fails_since_match=N pin_at=N hal_permanent=0|1
+ *                                screen_mode=report|hold hal_screen=-1|0|1
  *                                touches=N touch_matches=N touch_fails=N touch_retries=N
  *                                screen_restarts=N [reason=...]
  *                                (lockout: seconds left, 0 = none, -1 = PIN required)
@@ -137,6 +148,7 @@
  *                                state; "ok TTL restart" = the HAL process starts again
  *   lock GID                     drop the token (post_enroll)
  *   screen 0|1                   panel state from another source
+ *   screen-mode report|hold      the -X setting at run time
  *   fake-touch good|bad|partial|FID   fake-auto 0|1   (-F only)
  *   fake-lockout [KIND [MS]]     a type-7 message as the HAL sends it (-F only)
  *   fake-lockout-first 0|1       the simulated HAL sends it before the verdict (-F only)
@@ -185,9 +197,10 @@ static struct {
 	const char *drv_status, *ctl_dev, *state;
 	int gap_manual, gap_auto, auto_max;
 	int lockout_sec, reset_slot, pin_at, auth_timeout, screen_restart, restart_ms;
+	bool screen_hold;	/* -X hold: the HAL sees the panel on while an authentication runs */
 } cfg = {
 	.lockout_sec = 30, .reset_slot = -1, .pin_at = 15, .auth_timeout = 30,
-	.screen_restart = 1, .restart_ms = 40,
+	.screen_restart = 1, .restart_ms = 20, .screen_hold = true,
 	.drv_status = "/sys/class/misc/focaltech_fp/status", .ctl_dev = "/dev/focaltech_fp",
 	.gap_manual = 1, .gap_auto = 30, .auto_max = 3,
 	.root = T2_DEFAULT_ROOT, .lib = T2_DEFAULT_FP_HAL, .gklib = T2_DEFAULT_GK_HAL,
@@ -287,7 +300,7 @@ static struct {
 		int touches;
 		int pend_acq;	/* ACQUIRED of a touch still without a verdict, -1 none */
 		uint64_t pend_ms;
-		uint64_t deadline_ms;	/* 0 = none */
+		uint64_t deadline_ms;	/* CLOCK_BOOTTIME, 0 = none */
 	} au;
 	int t_touches, t_match, t_fail, t_retry;	/* touches since the daemon started */
 	int screen_restarts;
@@ -302,7 +315,27 @@ static struct {
 	} tok;
 } st = { .owner = -1, .cur_gid = -1, .screen_on = true, .powerd_fd = -1, .au.pend_acq = -1 };
 
-#define LOG(...) do { printf("t2-fpd: " __VA_ARGS__); putchar('\n'); } while (0)
+/*
+ * Every line of ours ends with the time on CLOCK_MONOTONIC (stands still in suspend) and on
+ * CLOCK_BOOTTIME (runs on): "[m 123.456 b 130.789]", for laying the log next to the kernel's
+ * (dmesg is on MONOTONIC) and t2-powerd's suspend/resume. The HAL's own lines have no stamp.
+ */
+static void log_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void log_line(const char *fmt, ...)
+{
+	struct timespec m, b;
+	va_list ap;
+
+	clock_gettime(CLOCK_MONOTONIC, &m);
+	clock_gettime(CLOCK_BOOTTIME, &b);
+	fputs("t2-fpd: ", stdout);
+	va_start(ap, fmt);
+	vprintf(fmt, ap);
+	va_end(ap);
+	printf(" [m %lld.%03ld b %lld.%03ld]\n", (long long)m.tv_sec, m.tv_nsec / 1000000,
+	       (long long)b.tv_sec, b.tv_nsec / 1000000);
+}
+#define LOG(...) log_line(__VA_ARGS__)
 
 /* ---- the one session per boot: state file, driver status, re-open gap ---- */
 
@@ -527,21 +560,92 @@ static void hal_result(int rc)
 	}
 }
 
-static void screen_report(void)
+/*
+ * What the HAL is told about the panel (the driver's "screen" attribute -> FF_DRI_EVT_SCREEN_*):
+ * the panel state, except in hold mode (-X hold, the default), where an armed authentication
+ * keeps it "on". With the panel state reported at once ("report": cancel, SCREEN_OFF,
+ * authenticate) no touch reached the HAL while the panel was off on this phone; with hold the
+ * screen-off unlock works (phone, 26.11.2026). The HAL then never sends the chip to sleep while
+ * armed.
+ */
+static int hal_screen = -1;	/* what the driver was told last, -1 nothing yet */
+
+static bool screen_wanted(bool auth)
+{
+	return st.screen_on || (cfg.screen_hold && auth);
+}
+
+static void screen_write(bool on, bool force)
 {
 	int rc;
 
-	if (st.cur_gid < 0 || !cfg.screen[0])
+	bool same = hal_screen == on;
+
+	if (st.cur_gid < 0 || !cfg.screen[0] || (!force && same))
 		return;
-	rc = t2_screen_write(cfg.screen, st.screen_on);
+	rc = t2_screen_write(cfg.screen, on);
+	hal_screen = on;
 	if (rc) {
 		if (!st.screen_known_fail)
-			LOG("screen %d -> %s: %s", st.screen_on, cfg.screen, strerror(-rc));
+			LOG("screen %d -> %s: %s", on, cfg.screen, strerror(-rc));
 		st.screen_known_fail = true;
 	} else {
 		st.screen_known_fail = false;
-		LOG("screen %s reported to the driver", st.screen_on ? "on" : "off");
+		LOG("screen %s reported to the driver%s%s", on ? "on" : "off",
+		    on && !st.screen_on ? " (panel off; held on for the running authentication, -X hold)" : "",
+		    same ? " (the same state again: the HAL ignores a repeated state)" : "");
 	}
+}
+
+static void screen_report(void)
+{
+	screen_write(screen_wanted(st.op == OP_AUTH), true);
+}
+
+/*
+ * Wait until the HAL has read the driver's pending screen event (its event thread fetches the
+ * bits with GET_EVENT_INFO and handles them right after). Returns the ms waited, -1 when the
+ * driver gives no figure (no status file: simulated HAL) or the HAL did not read it within
+ * 300 ms.
+ */
+#define T2_EVT_SCREEN_BITS 0x6	/* FF_POLLEVT_SCREEN_ON | FF_POLLEVT_SCREEN_OFF */
+static int wait_hal_fetch(void)
+{
+	uint64_t t0 = t2_now_ms();
+	long long ev;
+
+	if (drv_field("events", &ev))
+		return -1;
+	while (ev & T2_EVT_SCREEN_BITS) {
+		if (t2_now_ms() - t0 >= 300)
+			return -1;
+		usleep(5 * 1000);
+		if (drv_field("events", &ev))
+			return -1;
+	}
+	return (int)(t2_now_ms() - t0);
+}
+
+/* after every turn of the main loop: an authentication that ended lets a held state go */
+static void screen_sync(void)
+{
+	screen_write(screen_wanted(st.op == OP_AUTH), false);
+}
+
+/* the driver's counters, for laying our lines next to the interrupts */
+static const char *drv_irqs(void)
+{
+	static char b[96];
+	long long n = -1, hi = -1, hh = -1;
+
+	if (drv_field("irq_count", &n)) {
+		b[0] = 0;
+		return b;
+	}
+	drv_field("hold_irq", &hi);
+	drv_field("hold_hal", &hh);
+	snprintf(b, sizeof(b), " (driver: irq_count %lld hold_irq %lld hold_hal %lld)", n, hi, hh);
+	return b;
 }
 
 static void drop_token(const char *why)
@@ -575,6 +679,30 @@ static int use_group(unsigned gid)
 	if (first)
 		screen_report();	/* the HAL wants it once its TA session is up */
 	return 0;
+}
+
+/*
+ * A match with the panel off: t2-powerd lights the panel now (its hooks/screen-on), right
+ * after the verdict. One line on a fresh connection, no wait for the answer.
+ */
+static void powerd_wake_screen(void)
+{
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	static const char req[] = "wake-screen fingerprint\n";
+	int fd;
+
+	if (!cfg.powerd[0])
+		return;
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd < 0)
+		return;
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", cfg.powerd);
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) ||
+	    write(fd, req, sizeof(req) - 1) != sizeof(req) - 1)
+		LOG("panel on not requested: %s: %s", cfg.powerd, strerror(errno));
+	else
+		LOG("panel on requested from t2-powerd (match with the panel off)");
+	close(fd);
 }
 
 /* the HAL's lockout message: not in hardware/fingerprint.h, the type number alone is known */
@@ -668,7 +796,8 @@ static void auth_begin(int ci, unsigned gid, int timeout)
 	st.au.gid = gid;
 	st.au.touches = 0;
 	st.au.pend_acq = -1;
-	st.au.deadline_ms = timeout > 0 ? t2_now_ms() + (uint64_t)timeout * 1000 : 0;
+	/* the limit is wall time (BOOTTIME): a suspended phone uses it up too */
+	st.au.deadline_ms = timeout > 0 ? boot_ms() + (uint64_t)timeout * 1000 : 0;
 }
 
 /* a touch that ended with an ACQUIRED alone: no verdict, not a failed attempt */
@@ -697,12 +826,13 @@ static void touch_verdict(int ci, unsigned fid)
 	st.t_touches++;
 	if (fid) {
 		st.t_match++;
-		LOG("touch %d: match fid %u (acquired %d)", st.au.touches, fid, acq);
+		LOG("touch %d: match fid %u (acquired %d), panel %s%s", st.au.touches, fid, acq,
+		    st.screen_on ? "on" : "off", drv_irqs());
 		csend(ci, "ev touch %d match %d %u", st.au.touches, acq, fid);
 	} else {
 		st.t_fail++;
-		LOG("touch %d: no match (acquired %d), %d failed since the last match: the session stays open, try again",
-		    st.au.touches, acq, st.fails_since_match);
+		LOG("touch %d: no match (acquired %d), %d failed since the last match: the session stays open, try again; panel %s%s",
+		    st.au.touches, acq, st.fails_since_match, st.screen_on ? "on" : "off", drv_irqs());
 		csend(ci, "ev touch %d fail %d 0", st.au.touches, acq);
 	}
 }
@@ -711,7 +841,8 @@ static void touch_verdict(int ci, unsigned fid)
 static void auth_end(int ci, const char *reason, long value)
 {
 	touch_retry(ci);
-	LOG("authentication over: %s %ld after %d touch(es)", reason, value, st.au.touches);
+	LOG("authentication over: %s %ld after %d touch(es)%s", reason, value, st.au.touches,
+	    drv_irqs());
 	csend(ci, "ev auth-end %s %ld %d", reason, value, st.au.touches);
 	st.au.deadline_ms = 0;
 }
@@ -921,6 +1052,8 @@ static void dispatch(const fingerprint_msg_t *m)
 		if (st.op == OP_AUTH)
 			touch_verdict(ci, m->data.authenticated.finger.fid);
 		if (m->data.authenticated.finger.fid) {
+			if (st.op == OP_AUTH && !st.screen_on)
+				powerd_wake_screen();	/* first: the panel comes on at once */
 			if (st.op == OP_AUTH)
 				auth_end(ci, "match", m->data.authenticated.finger.fid);
 			st.op = OP_NONE;	/* a match ends authenticate() */
@@ -949,7 +1082,7 @@ static void auth_tick(void)
 		return;
 	if (st.au.pend_acq >= 0 && now - st.au.pend_ms >= TOUCH_SETTLE_MS)
 		touch_retry(st.owner);
-	if (st.au.deadline_ms && now >= st.au.deadline_ms) {
+	if (st.au.deadline_ms && boot_ms() >= st.au.deadline_ms) {
 		int ci = st.owner, rc = dev->cancel(dev);
 
 		LOG("authentication time limit reached: cancel = %d", rc);
@@ -970,8 +1103,8 @@ static int auth_poll_ms(void)
 		return ms;
 	if (st.au.pend_acq >= 0)
 		ms = (int64_t)(st.au.pend_ms + TOUCH_SETTLE_MS) - (int64_t)now;
-	if (st.au.deadline_ms && (int64_t)(st.au.deadline_ms - now) < ms)
-		ms = (int64_t)(st.au.deadline_ms - now);
+	if (st.au.deadline_ms && (int64_t)(st.au.deadline_ms - boot_ms()) < ms)
+		ms = (int64_t)(st.au.deadline_ms - boot_ms());
 	return ms < 1 ? 1 : ms > 1000 ? 1000 : ms;
 }
 
@@ -1143,9 +1276,15 @@ static void cmd_auth(int ci, unsigned gid, int timeout)
 		csend(ci, "err hal set_active_group failed");
 		return;
 	}
+	if (hal_screen != screen_wanted(true)) {
+		/* -X hold: "on" before authenticate(), taken by the HAL first */
+		screen_write(screen_wanted(true), false);
+		wait_hal_fetch();
+	}
 	rc = dev->authenticate(dev, 0, gid);
-	LOG("authenticate(gid %u) = %d: one session for all touches until a match, cancel, %s or lockout",
-	    gid, rc, timeout > 0 ? "its time limit" : "(no time limit)");
+	LOG("authenticate(gid %u) = %d: one session for all touches until a match, cancel, %s or lockout; panel %s%s",
+	    gid, rc, timeout > 0 ? "its time limit" : "(no time limit)", st.screen_on ? "on" : "off",
+	    drv_irqs());
 	hal_result(rc);
 	if (rc) {
 		csend(ci, "err hal authenticate %d", rc);
@@ -1190,15 +1329,21 @@ static void screen_set(bool on, bool force)
 	if (!changed && !force)
 		return;
 	st.screen_on = on;
-	if (on || !changed || st.op != OP_AUTH || !cfg.screen_restart) {
-		screen_report();
+	LOG("panel %s%s", on ? "on" : "off", st.op == OP_AUTH ? " (an authentication is running)" : "");
+	if (on || !changed || st.op != OP_AUTH || !cfg.screen_restart || cfg.screen_hold) {
+		screen_write(screen_wanted(st.op == OP_AUTH), force);
 		return;
 	}
 	rc = dev->cancel(dev);
 	st.cancel_pending++;
 	touch_retry(ci);
 	LOG("screen off during the authentication: cancel = %d", rc);
-	screen_report();
+	screen_write(false, true);
+	rc = wait_hal_fetch();
+	if (rc >= 0)
+		LOG("the HAL took the screen-off event after %d ms", rc);
+	else
+		LOG("no sign that the HAL took the screen-off event (no driver figure, or not within 300 ms)");
 	usleep(cfg.restart_ms * 1000);
 	rc = dev->authenticate(dev, 0, st.au.gid);
 	LOG("authenticate(gid %u) again after the screen-off = %d", st.au.gid, rc);
@@ -1329,12 +1474,13 @@ static void handle_line(int ci, char *line)
 	if (!strcmp(argv[0], "status")) {
 		int left = lockout_left();
 
-		csend(ci, "ok mode=%s group=%ld screen=%d op=%s session=1 since=%llu reopens=%d unasked_cancel=%d lockout=%d lockouts=%d fails=%d matches=%d lockout_kind=%s fails_since_match=%d pin_at=%d hal_permanent=%d touches=%d touch_matches=%d touch_fails=%d touch_retries=%d screen_restarts=%d",
+		csend(ci, "ok mode=%s group=%ld screen=%d op=%s session=1 since=%llu reopens=%d unasked_cancel=%d lockout=%d lockouts=%d fails=%d matches=%d lockout_kind=%s fails_since_match=%d pin_at=%d hal_permanent=%d screen_mode=%s hal_screen=%d touches=%d touch_matches=%d touch_fails=%d touch_retries=%d screen_restarts=%d",
 		      cfg.fake ? "fake" : "real", st.cur_gid, st.screen_on, op_names[st.op],
 		      (unsigned long long)(st.opened_ms / 1000), st.reopens, st.unasked_cancel,
 		      left, st.lockouts, st.fails, st.matches,
 		      left < 0 ? "pin" : left ? "timed" : "none", st.fails_since_match, cfg.pin_at,
-		      st.hal_permanent, st.t_touches, st.t_match, st.t_fail, st.t_retry,
+		      st.hal_permanent, cfg.screen_hold ? "hold" : "report", hal_screen,
+		      st.t_touches, st.t_match, st.t_fail, st.t_retry,
 		      st.screen_restarts);
 	} else if (!strcmp(argv[0], "enumerate") && argc == 2) {
 		cmd_enumerate(ci, A(1));
@@ -1369,6 +1515,12 @@ static void handle_line(int ci, char *line)
 		cmd_pin_state(ci, A(1));
 	} else if (!strcmp(argv[0], "screen") && argc == 2) {
 		screen_set(A(1) != 0, true);
+		csend(ci, "ok");
+	} else if (!strcmp(argv[0], "screen-mode") && argc == 2 &&
+		   (!strcmp(argv[1], "report") || !strcmp(argv[1], "hold"))) {
+		cfg.screen_hold = !strcmp(argv[1], "hold");
+		LOG("screen-off mode %s", argv[1]);
+		screen_sync();
 		csend(ci, "ok");
 	} else if (cfg.fake && !strcmp(argv[0], "fake-touch") && argc == 2) {
 		fake_hal_touch(argv[1]);
@@ -1520,6 +1672,9 @@ static void powerd_read(void)
 		*nl = 0;
 		if (!strcmp(buf, "event screen on") || !strcmp(buf, "event screen off"))
 			screen_set(!strcmp(buf, "event screen on"), false);
+		else if (!strcmp(buf, "event suspend") || !strncmp(buf, "event wake ", 11) ||
+			 !strcmp(buf, "event maintenance"))
+			LOG("t2-powerd: %s; op %s%s", buf + 6, op_names[st.op], drv_irqs());
 		len -= nl - buf + 1;
 		memmove(buf, nl + 1, len);
 	}
@@ -1635,7 +1790,7 @@ static void usage(void)
 		"              [-u uid] [-g gid] [-x groups] [-A uid] [-T ttl-max] [-D]\n"
 		"              [-w sec] [-W sec] [-M count] [-Y driver-status] [-f control-device]\n"
 		"              [-R state-file] [-L lockout-sec] [-K reset-slot] [-Q fails]\n"
-		"              [-a auth-timeout] [-O 0|1] [-o restart-ms]\n");
+		"              [-a auth-timeout] [-O 0|1] [-o restart-ms] [-X report|hold]\n");
 	exit(2);
 }
 
@@ -1675,7 +1830,7 @@ int main(int argc, char **argv)
 	t2_prog = "t2-fpd";
 	if (getenv("T2_VENDOR_ROOT"))
 		cfg.root = getenv("T2_VENDOR_ROOT");
-	while ((opt = getopt(argc, argv, "Fr:l:G:d:k:s:P:S:n:u:g:x:A:T:Dw:W:M:Y:f:R:L:K:Q:a:O:o:h")) != -1) {
+	while ((opt = getopt(argc, argv, "Fr:l:G:d:k:s:P:S:n:u:g:x:A:T:Dw:W:M:Y:f:R:L:K:Q:a:O:o:X:h")) != -1) {
 		switch (opt) {
 		case 'F': cfg.fake = 1; break;
 		case 'r': cfg.root = optarg; break;
@@ -1705,6 +1860,11 @@ int main(int argc, char **argv)
 		case 'a': cfg.auth_timeout = atoi(optarg); break;
 		case 'O': cfg.screen_restart = atoi(optarg) != 0; break;
 		case 'o': cfg.restart_ms = atoi(optarg); break;
+		case 'X':
+			if (strcmp(optarg, "report") && strcmp(optarg, "hold"))
+				usage();
+			cfg.screen_hold = !strcmp(optarg, "hold");
+			break;
 		default: usage();
 		}
 	}
@@ -1715,7 +1875,7 @@ int main(int argc, char **argv)
 	if (cfg.ttl_max < 10)
 		cfg.ttl_max = 10;
 	if (cfg.restart_ms < 0 || cfg.restart_ms > 1000)
-		cfg.restart_ms = 40;
+		cfg.restart_ms = 20;
 	if (cfg.pin_at < 1 || cfg.pin_at > 19) {
 		fprintf(stderr, "t2-fpd: -Q takes 1..19 (the HAL locks for good at 20)\n");
 		return 2;
@@ -1853,6 +2013,7 @@ int main(int argc, char **argv)
 		}
 		drain();
 		auth_tick();
+		screen_sync();
 		if (st.tok.valid && t2_now_ms() >= st.tok.expires_ms && st.op != OP_ENROLL)
 			drop_token("expired");
 		if (st.restart_pending && !term_requested)

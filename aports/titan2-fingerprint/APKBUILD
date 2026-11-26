@@ -8,7 +8,7 @@
 # vendor files. Source: this repository (`make dist`, then titan2-tools' scripts/t2-repo.sh aport,
 # which writes the sha512sums; by hand: `abuild checksum`).
 pkgname=titan2-fingerprint
-pkgver=0.4
+pkgver=0.5
 pkgrel=0
 pkgdesc="Unihertz Titan 2 fingerprint: FocalTech HAL in-process, TEE supplicant, fprintd-compatible D-Bus service"
 url="https://github.com/Serlk/titan2-fingerprint"
@@ -20,7 +20,7 @@ license="GPL-2.0-or-later"
 # touch never reaches the HAL's worker thread, without 0008 t2-fpd dies with SIGBUS.
 # Bump both lines with every new loader patch.
 depends="titan2-vendor-runtime bionic_translation=0_git20260317-r108 openrc dbus"
-makedepends="titan2-vendor-runtime-dev bionic_translation-dev=0_git20260317-r108 dbus-dev linux-pam-dev"
+makedepends="titan2-vendor-runtime-dev bionic_translation-dev=0_git20260317-r108 dbus-dev linux-pam-dev linux-headers"
 # the lock screen's PAM side: /etc/pam.d/t2-lockscreen (PIN = account password, pam_faillock),
 # t2-lockscreen-fingerprint (pam_fprintd), passwd (the PIN sync), pam_t2fp.so and its helper
 subpackages="$pkgname-pam:_pam"

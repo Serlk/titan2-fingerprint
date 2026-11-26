@@ -16,11 +16,14 @@ D-Bus service, so `fprintd-*` tools and `pam_fprintd` work.
 > seen on the phone with one HAL session per command (some sessions failed to bring the
 > sensor up, and the match rate was low) led to the current design: `t2-fpd` keeps one HAL
 > session per boot, one authentication runs across all touches, and the sensor's lockout is
-> handled as the HAL keeps it. `t2-fpd` runs on the phone with bionic_translation 0008; the
-> one-session daemon, the open authentication session, the lockout handling and the lock
-> screen PAM stacks are tested on a PC against a simulated HAL, and their phone acceptance
-> (`t2-fp-sessiontest`, `t2-fp-matchtest -A`, the checks in
-> [docs/lock-screen.md](docs/lock-screen.md)) is still to be done.
+> handled as the HAL keeps it. `t2-fpd` runs on the phone with bionic_translation 0008. On
+> 26.11.2026 a desktop's lock screen on the PAM services of `titan2-fingerprint-pam` unlocked
+> the phone with the PIN and with the finger, with the panel on and **with the panel off** (the
+> phone asleep, a touch wakes and unlocks it; [Screen-off unlock](#screen-off-unlock)). Still
+> to be done on the phone: the counted acceptance runs (`t2-fp-screenofftest`,
+> `t2-fp-sessiontest`, `t2-fp-matchtest -A`) and the remaining checks in
+> [docs/lock-screen.md](docs/lock-screen.md); the battery cost of the screen-off unlock is not
+> measured.
 >
 > The setup below has been run on our phone step by step, but not yet end to end on a freshly
 > installed phone; please report what differs.
@@ -64,6 +67,7 @@ your device. Secrets the TEE keeps (secure storage, password handles) stay on yo
 | `src/t2-fpd.c`, `openrc/t2-fpd` | the HAL daemon: one HAL session per boot, requests on a local socket, the authentication session and the lockout (below) |
 | `src/t2-fp.c` | CLI client of t2-fpd (`probe`, `pin set/verify/clear`, `enroll`, `auth`, `list`, `remove`, `status`, `cancel`, `screen 0\|1`); `t2-fp -B` is the stand-alone bring-up mode with the HALs in its own process |
 | `src/t2-fprintd.c`, `src/t2-fpctl.c`, `dbus/`, `files/t2-fpd.conf`, `openrc/t2-fprintd` | fprintd-compatible D-Bus front end of t2-fpd and its client |
+| `src/t2-haptic.c` | `t2-haptic ON[,OFF,ON...]` (ms): the vibration motor through FF_RUMBLE on the `regulator-haptic` input device, for tests and scripts |
 | `src/t2-fphal.[ch]` | HAL helpers shared by t2-fp and t2-fpd (on top of `t2-hal` of titan2-vendor-runtime) |
 | `src/fake_hal.[ch]`, `src/bionic_stub.c` | simulated HAL (`t2-fpd -F`) for PC tests |
 | `openrc/t2-teed` | the TrustKernel supplicant `teed` of the factory firmware in the bionic chroot |
@@ -76,6 +80,7 @@ your device. Secrets the TEE keeps (secure storage, password handles) stay on yo
 | `files/t2-fp-touchtest` | touch chain test on the phone: each interrupt of the touch window followed from the IRQ to the HAL's result, with a verdict (`vm/touchtest-dry.sh` is its PC dry run) |
 | `src/t2-fp-semtest.c`, `src/semtest-module.c` | loader check without sensor or TEE: which object provides each `sem_*` import of a bionic library, and whether the counts agree |
 | `files/t2-fp-sessiontest`, `files/t2-fp-matchtest` | phone acceptance of the one-session daemon, and match measurements / the acceptance of the open session (`-A`); `vm/sessiontest-dry.sh`, `vm/matchtest-dry.sh` are their PC dry runs |
+| `files/t2-fp-screenofftest` | phone acceptance of the screen-off unlock (`vm/screenofftest-dry.sh` is its PC dry run) |
 | `vm/` | qemu harness: the real tkcore core with a fake secure world, a fake sensor device, the t2-fpd/t2-fprintd/PAM bench |
 | `include/hardware/` | AOSP HAL headers (Apache-2.0) |
 | `aports/titan2-fingerprint` | Alpine package |
@@ -84,7 +89,7 @@ your device. Secrets the TEE keeps (secure storage, password handles) stay on yo
 
 ```
 git clone https://github.com/Serlk/titan2-tools ../titan2-tools   # VENDOR_RUNTIME default
-make                    # needs bionic_translation-dev, dbus-dev, linux-pam-dev
+make                    # needs bionic_translation-dev, dbus-dev, linux-pam-dev, linux-headers
 make FAKE_ONLY=1        # t2-fpd and t2-fp without libdl_bio (simulated HAL): PC tests
 make dist               # tarball for aports/titan2-fingerprint, then abuild checksum
 ```
@@ -143,12 +148,46 @@ by itself and reports each touch once; after a touch without a match the session
 Per touch `t2-fp auth` prints `touch N: MATCH fid F`, `no match, try again`, `no match
 (insufficient), try again` or `no verdict (too fast), try again: not a failed attempt`, then
 `auth over: ...`. `-t SEC` is the session's time limit (default 30, 0 = none), `-N N` ends it
-after N touches without a match. When the panel goes off during a session, t2-fpd cancels,
-hands the panel state to the driver and starts the authentication again after `-o` ms (40;
-`-O 0` turns it off). The fprintd front end keeps the same session across fprintd's
-`VerifyStop`/`VerifyStart` (a `VerifyStart` for the same user and finger within 3 s takes
-the running authentication over), so pam_fprintd's `max-tries` and a locker's retries run
-in one sensor session.
+after N touches without a match. A session's time limit runs on CLOCK_BOOTTIME (time asleep
+counts). When the panel goes off during a session, the default (`-X hold`) changes nothing:
+the HAL keeps seeing the panel on while the authentication is armed (next section). With
+`-X report` t2-fpd cancels, hands the panel state to the driver, waits until the HAL has taken
+that event and starts the authentication again `-o` ms later (20; `-O 0` turns the restart
+off). The fprintd front end keeps the same session across fprintd's
+`VerifyStop`/`VerifyStart` and also across `Release` and a claimer that leaves the bus (a
+`VerifyStart` for the same user and finger within 3 s takes the running authentication
+over), so pam_fprintd's `max-tries` and a locker's back-to-back conversations run in one
+sensor session.
+
+### Screen-off unlock
+
+With the panel off the phone sleeps while the lock screen's fingerprint conversation stays
+armed; a touch wakes the phone (the sensor interrupt is a wake-up source, t2-powerd keeps the
+system up for 10 s after a `focaltech_fp-irq` wake-up), a match unlocks, and the panel comes
+on; a failed touch leaves it dark.
+
+- **Hold mode** (`-X hold`, the default since package 0.5): t2-fpd tells the HAL "panel on"
+  for as long as an authentication is armed and the real state when it ends (`screen-mode
+  report|hold` on the socket, `screen_mode=` and `hal_screen=` in `t2-fp status`). It is
+  required on this phone: with `-X report` (the panel state at once) no touch reached the HAL
+  with the panel off. Verified on the phone on 26.11.2026: `touch 3: match fid ... panel off`,
+  then `panel on requested from t2-powerd (match with the panel off)`, then `authentication
+  over: match ... after 3 touch(es)` in `/var/log/t2-fpd.log`.
+- **The panel**: on a match with the panel off t2-fpd sends `wake-screen fingerprint` to
+  t2-powerd (titan2-tools `tools/powerd`) at once; t2-powerd runs its screen-on hook and
+  reports the panel on. The lock screen only unlocks.
+- **Haptics** are left to the desktop; `t2-haptic 30` (match) and `t2-haptic 40,60,40` (no
+  match) are there for tests.
+- **Log**: every line of t2-fpd ends with `[m MONOTONIC b BOOTTIME]`; t2-powerd's `suspend`,
+  `wake CLASS SOURCES` and `maintenance` events are logged with the running operation and the
+  driver's `irq_count hold_irq hold_hal`, and so are the session start, every touch (with the
+  panel state) and its end.
+- Kernel: no change (the IRQ is wake-enabled; the driver holds a 2 s `focaltech_fp-irq`
+  wake-up per interrupt and the HAL's `focaltech_fp-hal`).
+
+How a lock screen uses it: [docs/lock-screen.md](docs/lock-screen.md) section 3.5. Not done
+yet: the 20-attempt `t2-fp-screenofftest` run, and the battery cost of hold mode is not
+measured.
 
 ### Lockout
 
@@ -191,6 +230,14 @@ The test scripts never count a lockout as an attempt: they wait timed lockouts o
   saves. `-A`: 20 unlock attempts with up to 3 touches each; PASS when at least 65 % of the
   touches match within the touch, 18 of 20 attempts unlock, no failed sensor set-up and at
   least one template save.
+- `[T2_PIN=PIN] nohup t2-fp-screenofftest -y >/root/so.out 2>&1 &` (root, started detached:
+  close SSH and unplug USB, both keep the phone awake): 20 attempts of panel off, sleep, one
+  or two touches, guided by vibration only (three short buzzes: touch now; one: unlocked; two:
+  touch again). Per attempt: suspended or not, the screen-event order, the touch of the match,
+  the interrupt-to-HAL delay (`irq_log`), touch to verdict and to panel on; PASS when 17 of 20
+  unlock within 2 touches and 15 of 20 suspended, every attempt in order with the device event
+  within 200 ms, and the panel within 1 s of a first-image match. Results in
+  `/root/fp-screenofftest-*/summary.txt`.
 
 ## PC tests (no phone)
 
@@ -203,7 +250,13 @@ The test scripts never count a lockout as an attempt: they wait timed lockouts o
   panel-off restart.
 - `dbus-run-session -- sh vm/fprintd-session-dry.sh`: the lock screen path (hook, t2-fprintd,
   t2-fpd): one authentication for three touches, the lockout signal, ResetLockout, a killed
-  claimer releasing the device.
+  claimer (its authentication parked for the next client, cancelled after 3 s), two
+  conversations in one authentication.
+- `sh vm/screenoff-dry.sh`: t2-fpd against a fake t2-powerd: the time stamps, suspend and
+  wake logging, an armed session with the panel off and no limit, `wake-screen` on a match
+  with the panel off, report and hold modes.
+- `sh vm/screenofftest-dry.sh [pass]`: `t2-fp-screenofftest` against fakes (the exact counts
+  of four mixed attempts, or a passing run).
 - `dbus-run-session -- sh vm/pam-stack-dry.sh`: the shipped PAM stacks with `pam_t2fp.so`
   (faillock steps with scaled times, the sensor reset after a right PIN, the PIN sync of
   `passwd`, the root part in `unshare -r`).

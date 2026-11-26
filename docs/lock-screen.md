@@ -54,17 +54,19 @@ Rules that follow from it:
 
 ### 3.1 When it runs
 
-- Start it while the lock surface is shown **and the panel is on**; stop it when the panel
-  goes off, on a PIN unlock and when the lock ends. (A touch with the panel off is not tested
-  on this stack yet; until it is, keep the "panel on" condition.)
+- Run it for as long as the lock surface is shown, **also while the panel is off**: a touch
+  with the panel off then wakes the phone and unlocks it (section 3.5). Stop it only on a PIN
+  unlock, when the lock ends and during a sensor lockout (3.4).
 - One conversation is one sensor session for all touches: after a failed touch the next one
   is taken in the same session, nothing needs restarting (pam_fprintd retries up to
   `max-tries`, t2-fprintd keeps one sensor session across those retries).
 - Also in a separate helper process (as KDE's `kde-fingerprint`). Stop = end the helper
   (SIGTERM). t2-fprintd releases the device when the fprintd client that claimed it leaves the
   bus, so a killed helper never leaves the sensor busy.
-- When it ends (failure, timeout), start it again while "shown and panel on" holds, at most
-  once every 2 s, and not during a sensor lockout (3.4).
+- When it ends (failure, timeout, `PAM_MAXTRIES`), start the next one at once (within 1 s),
+  not during a sensor lockout (3.4). t2-fprintd keeps the sensor session for 3 s after a
+  conversation ends ("parked"), so the next conversation goes on with the same session; a
+  touch in between is given to the next conversation.
 
 ### 3.2 What to show
 
@@ -101,6 +103,33 @@ that when the PIN is right (pam_t2fp, in the background, without delaying the un
 the sensor was locked, t2-fpd restarts its HAL for it (about 1-2 s), during which the
 fingerprint conversation may answer "unavailable"; restart it as in 3.1. Without the signal
 (another device, say) everything works, only the texts are generic.
+
+### 3.5 With the panel off
+
+- Do not hold a sleep inhibitor (a t2-powerd lease) while the panel is off: the phone should
+  sleep. The sensor interrupt is a wake-up source; t2-powerd counts that wake-up as a user
+  wake-up (`focaltech_fp-irq`) and keeps the system up for 10 s, enough for the image, the
+  match, the PAM answer and the locker's reaction. The wake-up alone does not light the panel.
+- A match with the panel off: the system side lights the panel. t2-fpd asks t2-powerd for it
+  (`wake-screen`) at the verdict, before the result reaches PAM; t2-powerd runs its
+  `screen-on` hook. On `PAM_SUCCESS` the locker only unlocks, exactly as after a PIN. Turning
+  the outputs on once more from the locker does no harm (a fallback for a t2-powerd without
+  `wake-screen`). From the touch to the picture it takes about a second; the verdict itself
+  comes 60-400 ms after the touch.
+- A failed touch ("Failed to match fingerprint") with the panel off: keep the panel off; the
+  conversation goes on (pam_fprintd retries up to `max-tries`, then start a new one at once).
+  Hints ("Swipe too short", ...) with the panel off: show nothing.
+- A sensor lockout with the panel off: nothing to light; restart as in 3.4.
+- On the system side t2-fpd tells the HAL "panel on" for as long as an authentication is armed
+  (`-X hold`, the default): this phone takes no touch with the panel off otherwise.
+
+Haptic feedback is the locker's (the desktop's) job; nothing on the system side vibrates.
+The motor is the input device named `regulator-haptic` (find its `/dev/input/eventN` by
+`/sys/class/input/event*/device/name`; the number is not fixed), `EV_FF` / `FF_RUMBLE` only,
+on/off at one voltage (any non-zero magnitude), length = `replay.length` in ms, access for the
+group `input`. Vibrate on the verdict (the PAM message), not on the touch: pam_fprintd reports
+nothing before the verdict. `t2-haptic 30` and `t2-haptic 40,60,40` (this package) play a short
+pulse and a double pulse for trying it out.
 
 ## 4. Settings
 
@@ -142,12 +171,18 @@ fingerprint conversation may answer "unavailable"; restart it as in 3.1. Without
 4. 5 failed touches: "fingerprint again in 30 s" (with the signal of 3.4) or a generic
    refusal (without), the PIN still works; after 15 failed touches the finger only after the
    PIN; after the PIN the finger opens again.
-5. Panel off during a scan: the sensor is released (`t2-fp status`: `op=none`); panel on: the
-   scan runs again.
+5. Panel off during a scan: the scan goes on (`t2-fp status`: `op=auth`, `screen_mode=hold
+   hal_screen=1`).
 6. PIN change in the settings: the new PIN opens, the old one does not; enrolling a new finger
    takes the new PIN.
 7. Kill the fingerprint helper (`kill -9`): the locker lives on, the scan runs again within
    2 s.
+8. Screen off: the panel off, the phone asleep, a touch of an enrolled finger lights the panel
+   and unlocks; another finger leaves the panel dark.
 
-These checks have not been run on the phone yet; the PC tests in `vm/` (`pam-stack-dry.sh`,
-`fprintd-session-dry.sh`, `hooks/screen-lock/test_t2_fp_unlock.py`) cover the system side.
+On 26.11.2026 the unlock with the right PIN, the fingerprint unlock with the panel on and the
+screen-off unlock with an enrolled finger (8, with `-X hold`) worked on the phone with a desktop's lock screen on these
+PAM services; the other checks have not been run on the phone yet. The PC tests in `vm/`
+(`pam-stack-dry.sh`, `fprintd-session-dry.sh`, `screenoff-dry.sh`,
+`hooks/screen-lock/test_t2_fp_unlock.py`) cover the system side; `t2-fp-screenofftest` is the
+20-attempt phone acceptance of the screen-off unlock (README).

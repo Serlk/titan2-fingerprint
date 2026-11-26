@@ -1,0 +1,262 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 serlk <22211586+Serlk@users.noreply.github.com>
+#
+# t2-fp-screenofftest: phone acceptance of the screen-off unlock. Runs on the phone as root,
+# through t2-fpd and t2-powerd, without the desktop's lock screen: t2-fp stands in for it.
+#
+#   [T2_PIN=1234] nohup t2-fp-screenofftest [-o DIR] [-n N] [-w SEC] -y >/root/so.out 2>&1 &
+#     -o DIR  output directory (default /root/fp-screenofftest-YYYYmmdd-HHMMSS)
+#     -n N    attempts (default 20)
+#     -w SEC  how long to leave the screen off before touching (default 30: t2-powerd suspends
+#             20 s after the screen goes off); the script cannot count it, the phone sleeps
+#     -y      start at once (no Enter)
+#   Close SSH and unplug USB after the start: both keep the phone awake (inhibit_on_ssh,
+#   inhibit_on_usb_host). Results in DIR/summary.txt.
+#
+# One attempt, guided by vibration only (the screen is off):
+#   1. t2-fp auth starts (one session, no time limit, at most 2 touches), the panel goes off
+#      (niri power-off-monitors): t2-fpd cancels, reports SCREEN_OFF, authenticates again;
+#   2. three short buzzes: the screen is off. Wait about SEC seconds by a clock, then touch the
+#      sensor once with the ENROLLED finger;
+#   3. a match: t2-fpd asks t2-powerd to light the panel, one short buzz. A failed touch: a
+#      double buzz, touch again (the second and last touch). Two failed: one long buzz;
+#   4. the panel is lit (if it is not yet), a few seconds' pause, the next attempt.
+# A timed lockout is waited out and the attempt is made again (not counted); a PIN requirement
+# stops the run (with T2_PIN the PIN is verified at the end). Three long buzzes: done.
+#
+# Counted per attempt, from t2-fpd's time-stamped lines, the HAL's lines between them, and the
+# driver's irq_log taken after the attempt:
+#   suspended    a "t2-powerd: suspend; op auth" line while the session was armed
+#   order        report mode: the HAL's "got 'FF_DRI_EVT_SCREEN_OFF'" before the authenticate()
+#                that armed it (our "screen off reported to the driver" where the HAL logs no
+#                screen lines); hold mode (the default, required on this phone): no screen-off
+#                to the driver while armed ("ok(hold)")
+#   touches      the touch of the match (1, 2) or none
+#   irq_to_hal   from the first interrupt after the arm to the HAL's read of it (irq_log
+#                "fetched +N us"): the "got the device event" delay, <= 200 ms
+#   to_verdict   from the first interrupt of the matching touch to t2-fpd's match line;
+#                to_panel: to t2-fpd's "panel on"
+#                (t2-powerd's answer after its screen-on hook ran); first-image matches <= 1 s
+#   zjj_armed    zjj lines while armed (must be 0); zjj_after: from the match to the HAL's
+#                SCREEN_ON (at most 3)
+# Pass: >= 85 % of the attempts (17 of 20) unlocked within 2 touches; >= 75 % (15 of 20)
+# suspended; every counted attempt with the right order, irq_to_hal <= 200 ms, zjj_armed 0,
+# zjj_after <= 3; to_panel <= 1 s for every first-image match.
+set -u
+VERSION=2026-11-26a
+
+N=20 WAIT=30 ASK=1
+OUT=/root/fp-screenofftest-$(date +%Y%m%d-%H%M%S)
+while getopts o:n:w:yh opt; do
+	case $opt in
+	o) OUT=$OPTARG ;;
+	n) N=$OPTARG ;;
+	w) WAIT=$OPTARG ;;
+	y) ASK=0 ;;
+	*) sed -n '5,43p' "$0"; exit 2 ;;
+	esac
+done
+PIN=${T2_PIN:-}
+# T2_SO_* overrides exist only for the PC dry run (vm/screenofftest-dry.sh)
+T2FP=${T2_SO_T2FP:-/usr/bin/t2-fp}
+HAPTIC=${T2_SO_HAPTIC:-/usr/bin/t2-haptic}
+POWERCTL=${T2_SO_POWERCTL:-/usr/bin/t2-powerctl}
+FPDLOG=${T2_SO_FPDLOG:-/var/log/t2-fpd.log}
+IRQLOG=${T2_SO_IRQLOG:-/sys/class/misc/focaltech_fp/irq_log}
+PANEL_OFF=${T2_SO_PANEL_OFF:-}
+GAP=${T2_SO_GAP:-4}
+
+die() { echo "t2-fp-screenofftest: $*" >&2; exit 1; }
+say() { echo "== $*"; echo "$(date +%T) $*" >>"$OUT/steps.log"; }
+fsize() { if [ -r "$1" ]; then wc -c <"$1"; else echo 0; fi; }
+daemon_field() { "$T2FP" status 2>/dev/null | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }
+buzz() { "$HAPTIC" "$1" >/dev/null 2>&1 || :; }
+panel_off() {
+	if [ -n "$PANEL_OFF" ]; then
+		sh -c "$PANEL_OFF"
+		return
+	fi
+	for s in /run/user/*/niri*.sock /run/user/*/niri/*.sock; do
+		[ -S "$s" ] || continue
+		NIRI_SOCKET=$s niri msg action power-off-monitors 2>/dev/null
+	done
+}
+panel_on() { "$POWERCTL" wake-screen test >/dev/null 2>&1 || :; }
+
+[ "$(id -u)" = 0 ] || [ -n "${T2_SO_T2FP:-}" ] || die "run as root"
+mkdir -p "$OUT" || die "cannot create $OUT"
+: >"$OUT/steps.log"; : >"$OUT/attempts.txt"; : >"$OUT/lockouts.txt"
+say "t2-fp-screenofftest $VERSION, kernel $(uname -r), output $OUT"
+"$T2FP" status >"$OUT/status-before.txt" 2>&1 || die "t2-fpd does not answer (t2-fp status)"
+"$T2FP" list >"$OUT/list.txt" 2>&1
+grep -q 'templates of group .*: complete [0-9]' "$OUT/list.txt" || die "no enrolled finger (t2-fp list)"
+if [ $ASK = 1 ] && [ -t 0 ]; then
+	printf '\n%s attempts. Close SSH and unplug USB now, then follow the vibration:\n' "$N"
+	printf '  3 short = screen off, wait ~%s s, touch;  1 short = unlocked;  2 = touch again;\n' "$WAIT"
+	printf '  1 long = attempt failed;  3 long = done.  Press Enter to start... '
+	read -r _
+fi
+
+i=1 redo=0 STOPPED=
+while [ "$i" -le "$N" ]; do
+	nn=$(printf %02d "$i")
+	panel_on
+	sleep "$GAP"
+	F0=$(fsize "$FPDLOG")
+	say "attempt $nn"
+	# the lock screen's stand-in: one session, no time limit (5 min guard), at most 2 touches
+	{ "$T2FP" -T -t 300 -N 2 auth; echo $? >"$OUT/rc"; } >"$OUT/auth-$nn.txt" 2>&1 &
+	apid=$!
+	sleep 1.5
+	panel_off
+	sleep 2		# t2-powerd sees the panel go off (its DRM poll), t2-fpd re-arms
+	buzz 20,120,20,120,20
+	# the user's touches: feedback per touch from t2-fp's lines
+	seen=0
+	while kill -0 "$apid" 2>/dev/null; do
+		n=$(grep -c 't2-fp: touch [0-9]*: no match' "$OUT/auth-$nn.txt")
+		if [ "$n" -gt "$seen" ]; then
+			seen=$n
+			[ "$n" -lt 2 ] && buzz 40,60,40
+		fi
+		sleep 0.2
+	done
+	rc=$(cat "$OUT/rc" 2>/dev/null || echo 5)
+	if [ "$rc" = 0 ]; then buzz 30; RES=unlocked
+	elif [ "$rc" = 8 ]; then RES=lockout
+	elif [ "$rc" = 9 ]; then RES=pin-required
+	elif [ "$rc" = 4 ]; then buzz 400; RES=not-unlocked
+	else buzz 400; RES=error
+	fi
+	sleep 1.5	# SCREEN_ON and the zjj after the unlock land in the log
+	F1=$(fsize "$FPDLOG")
+	sfx=
+	[ "$RES" = lockout ] || [ "$RES" = pin-required ] && { redo=$((redo + 1)); sfx=-r$redo; }
+	tail -c +$((F0 + 1)) "$FPDLOG" 2>/dev/null | head -c $((F1 - F0)) >"$OUT/attempt-$nn$sfx.log"
+	cat "$IRQLOG" >"$OUT/irq-$nn$sfx.txt" 2>/dev/null
+	[ -n "$sfx" ] && mv "$OUT/auth-$nn.txt" "$OUT/auth-$nn$sfx.txt"
+	echo "$nn$sfx $RES exit=$rc" >>"$OUT/attempts.txt"
+	if [ "$RES" = lockout ]; then
+		left=$(daemon_field lockout)
+		echo "$(date +%T) attempt $nn: timed lockout, waited out (${left:-30} s)" >>"$OUT/lockouts.txt"
+		panel_on
+		w=0
+		while [ "$(daemon_field lockout_kind)" = timed ] && [ $w -lt $((${left:-30} + 15)) ]; do
+			sleep 1; w=$((w + 1))
+		done
+		continue
+	fi
+	if [ "$RES" = pin-required ]; then
+		STOPPED="the daemon required the PIN (attempt $i)"
+		break
+	fi
+	i=$((i + 1))
+done
+panel_on
+buzz 400,300,400,300,400
+if [ -n "$STOPPED" ] && [ -n "$PIN" ]; then
+	T2_PIN=$PIN "$T2FP" pin verify >>"$OUT/lockouts.txt" 2>&1 &&
+		echo "$(date +%T) after the stop: PIN verified, the daemon restarted its HAL" >>"$OUT/lockouts.txt"
+fi
+
+# --- the counts ---------------------------------------------------------------------------
+HOLD=$(daemon_field screen_mode)
+: >"$OUT/table.txt"
+for f in "$OUT"/attempt-[0-9][0-9].log; do
+	[ -f "$f" ] || continue
+	nn=${f##*attempt-}; nn=${nn%.log}
+	res=$(sed -n "s/^$nn \([a-z-]*\) .*/\1/p" "$OUT/attempts.txt")
+	awk -v nn="$nn" -v res="$res" -v irqf="$OUT/irq-$nn.txt" -v hold="$HOLD" '
+	# the BOOTTIME stamp of one of our lines, -1 without one
+	function bstamp(l,    m) { if (match(l, / b [0-9]+\.[0-9]+\]$/)) return substr(l, RSTART + 3, RLENGTH - 4) + 0; return -1 }
+	BEGIN {
+		ni = 0
+		while ((getline l < irqf) > 0) {
+			# "#N SEC.USEC line L events 0xE fetched +U us"
+			split(l, a, " ")
+			if (a[6] !~ /0x[0-9a-f]*[13579bdf]$/) continue	# the interrupt bit
+			irq_t[++ni] = a[2] + 0
+			irq_f[ni] = (l ~ /fetched \+/) ? substr(l, index(l, "fetched +") + 9) + 0 : -1
+		}
+		arm = -1; armline = 0; offhal = 0; offours = 0; offarmed = 0; order = "?"
+		zarm = 0; zafter = 0; state = "idle"; tch = 0; vlast = -1; mt = -1; mfirst = 1
+		susp = 0; panel = -1; rescans = 0
+	}
+	{ ln++ }
+	/got .FF_DRI_EVT_SCREEN_OFF. event/ { offhal = ln }
+	/^t2-fpd: screen off reported to the driver/ { offours = ln; if (state == "armed") offarmed++ }
+	/^t2-fpd: authenticate\(gid/ {
+		arm = bstamp($0); armline = ln; state = "armed"; vlast = arm
+		order = offhal ? (offhal < ln ? "ok" : "late") : (offours && offours < ln ? "ok(ours)" : "none")
+		offarmed = 0
+	}
+	/^t2-fpd: authentication over:/ { if (state == "armed") state = "ended" }
+	/^t2-fpd: t2-powerd: suspend; op auth/ { if (state == "armed") susp++ }
+	/zjj add: FF_SCREEN_STAT_OFF/ { if (state == "armed") zarm++; else if (state == "after") zafter++ }
+	/authentication is failed, rescan and try again/ && /focaltech:hal/ { if (state == "armed") rescans++ }
+	/^t2-fpd: touch [0-9]+: no match/ { vlast = bstamp($0); rescans = 0 }
+	/^t2-fpd: touch [0-9]+: match fid/ {
+		t = $0; sub(/.*t2-fpd: touch /, "", t); sub(/:.*/, "", t); tch = t + 0
+		mt = bstamp($0); mfirst = (rescans == 0); state = "after"
+		# the first interrupt after the arm or the last verdict: the matching touch
+		for (k = 1; k <= ni; k++) if (irq_t[k] > vlast) { tirq = irq_t[k]; break }
+	}
+	/^t2-fpd: panel on (\(|\[)/ { if (state == "after" && panel < 0) panel = bstamp($0) }
+	/got .FF_DRI_EVT_SCREEN_ON. event/ { if (state == "after") state = "on" }
+	END {
+		if (hold == "hold")
+			order = offarmed ? "off-while-armed" : "ok(hold)"
+		tv = (mt > 0 && tirq) ? sprintf("%.0f", (mt - tirq) * 1000) : "-"
+		tp = (panel > 0 && tirq) ? sprintf("%.0f", (panel - tirq) * 1000) : "-"
+		# the device-event delay of the first touch after the arm
+		for (k = 1; k <= ni; k++) if (arm > 0 && irq_t[k] > arm) { fet = irq_f[k]; break }
+		fe = (k <= ni && fet >= 0) ? sprintf("%.0f", fet / 1000) : "-"
+		printf "%s %s order=%s suspended=%d touches=%s first_image=%s irq_to_hal_ms=%s to_verdict_ms=%s to_panel_ms=%s zjj_armed=%d zjj_after=%d\n",
+			nn, res, order, susp, tch ? tch : "-", tch ? (mfirst ? "yes" : "no") : "-", fe, tv, tp, zarm, zafter
+	}' "$f" >>"$OUT/table.txt"
+done
+NA=$(grep -c . "$OUT/table.txt")
+NU=$(grep -c -E ' unlocked .*touches=[12] ' "$OUT/table.txt")
+NS=$(grep -c -v ' suspended=0 ' "$OUT/table.txt")
+BAD_ORDER=$(grep -c -E ' order=(late|none|off-while-armed|\?) ' "$OUT/table.txt")
+BAD_FETCH=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^irq_to_hal_ms=/) { v = substr($i, 15); if (v == "-" || v + 0 > 200) n++ } } END { print n + 0 }' "$OUT/table.txt")
+BAD_ZARM=$(grep -c -v ' zjj_armed=0 ' "$OUT/table.txt")
+BAD_ZAFT=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^zjj_after=/ && substr($i, 11) + 0 > 3) n++ } END { print n + 0 }' "$OUT/table.txt")
+BAD_PANEL=$(awk '/first_image=yes/ { for (i = 1; i <= NF; i++) if ($i ~ /^to_panel_ms=/) { v = substr($i, 13); if (v == "-" || v + 0 > 1000) n++ } } END { print n + 0 }' "$OUT/table.txt")
+HALSCR=$(cat "$OUT"/attempt-*.log 2>/dev/null | grep -c "FF_DRI_EVT_SCREEN")
+pct() { [ "$2" -gt 0 ] && echo $(( (100 * $1 + $2 / 2) / $2 )) || echo 0; }
+P1=FAIL; [ "$NA" -gt 0 ] && [ $((100 * NU)) -ge $((85 * NA)) ] && P1=PASS
+P2=FAIL; [ "$NA" -gt 0 ] && [ $((100 * NS)) -ge $((75 * NA)) ] && P2=PASS
+P3=FAIL; [ $((BAD_ORDER + BAD_FETCH + BAD_ZARM + BAD_ZAFT)) = 0 ] && [ "$NA" -gt 0 ] && P3=PASS
+P4=FAIL; [ "$BAD_PANEL" = 0 ] && [ "$NA" -gt 0 ] && P4=PASS
+V=PASS; for p in $P1 $P2 $P3 $P4; do [ $p = PASS ] || V=FAIL; done
+[ -n "$STOPPED" ] && V="FAIL (stopped: $STOPPED)"
+{
+	echo "t2-fp-screenofftest $VERSION $(date '+%F %T')  kernel $(uname -r)"
+	echo "packages: $(apk list -I titan2-fingerprint 2>/dev/null | awk '{ print $1 }' | tr '\n' ' ')  screen-off mode: $(daemon_field screen_mode)"
+	echo
+	echo "attempts: $NA   unlocked within 2 touches: $NU ($(pct "$NU" "$NA") %)   suspended while armed: $NS ($(pct "$NS" "$NA") %)"
+	echo "lockouts waited out (not attempts): $(grep -c 'timed lockout' "$OUT/lockouts.txt")"
+	echo "attempts with: SCREEN_OFF not before the arm $BAD_ORDER, device event later than 200 ms or not seen $BAD_FETCH, zjj while armed $BAD_ZARM, more than 3 zjj after the unlock $BAD_ZAFT"
+	echo "first-image matches with the panel later than 1 s after the touch (or not lit): $BAD_PANEL"
+	[ "$HALSCR" -gt 0 ] || echo "NOTE: no FF_DRI_EVT_SCREEN line of the HAL in the attempts: the order uses our own lines"
+	[ -n "$STOPPED" ] && echo "STOPPED: $STOPPED"
+	echo
+	echo "1 >= 85 % unlocked within 2 touches (17 of 20):   $P1"
+	echo "2 >= 75 % suspended while armed (15 of 20):        $P2"
+	echo "3 order, device event <= 200 ms, zjj 0 / <= 3:     $P3"
+	echo "4 touch -> panel <= 1 s for first-image matches:   $P4"
+	echo "verdict: $V"
+	echo
+	echo "## per attempt"
+	cat "$OUT/table.txt"
+	echo "## attempts (lockout / PIN runs are not counted)"
+	sed 's/^/    /' "$OUT/attempts.txt"
+	echo
+	echo "to_panel is t2-fpd's \"panel on\" line: t2-powerd's answer after its screen-on hook (niri"
+	echo "power-on-monitors) ran, i.e. the power-up started; for comparison, Android on the same phone:"
+	echo "380 ms to the verdict and 466 ms to the screen on, 59 ms to the verdict for a first-image match."
+	echo "files: summary.txt table.txt attempts.txt attempt-NN.log irq-NN.txt auth-NN.txt lockouts.txt steps.log"
+} >"$OUT/summary.txt"
+cat "$OUT/summary.txt"

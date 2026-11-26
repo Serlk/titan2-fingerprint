@@ -12,6 +12,7 @@ modules.order
 /libt2semtest.so
 /pam_t2fp.so
 /t2-fp-pam-helper
+/t2-haptic
 /semtest-stub/
 /aports/*/*.tar.gz
 __pycache__/

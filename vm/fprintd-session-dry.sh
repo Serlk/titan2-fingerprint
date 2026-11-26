@@ -110,12 +110,27 @@ for i in $(seq 40); do grep -q verifying "$W/claim.txt" && break; sleep 0.25; do
 "$W/src/t2-fp" -s "$K" status 2>/dev/null | grep -q 'op=auth'
 res $((! $?)) "a client claimed the device and verifies (op=auth)" "$W/claim.txt"
 kill -9 $cpid; wait $cpid 2>/dev/null
-for i in $(seq 20); do "$W/src/t2-fp" -s "$K" status 2>/dev/null | grep -q 'op=none' && break; sleep 0.1; done
-"$W/src/t2-fp" -s "$K" status 2>/dev/null | grep -q 'op=none' && grep -q 'claimer left the bus' "$W/fprintd.log"
-res $((! $?)) "the client killed with SIGKILL: claim released, the HAL operation cancelled (op=none)" "$W/fprintd.log"
+sleep 1
+"$W/src/t2-fp" -s "$K" status 2>/dev/null | grep -q 'op=auth' && grep -q 'claimer left the bus' "$W/fprintd.log" &&
+	grep -q 'verify parked for the next client' "$W/fprintd.log"
+res $((! $?)) "the client killed with SIGKILL: claim released, the authentication parked for the next client" "$W/fprintd.log"
+for i in $(seq 50); do "$W/src/t2-fp" -s "$K" status 2>/dev/null | grep -q 'op=none' && break; sleep 0.1; done
+"$W/src/t2-fp" -s "$K" status 2>/dev/null | grep -q 'op=none' && grep -q 'no VerifyStart within 3 s' "$W/fprintd.log"
+res $((! $?)) "...and cancelled when no client takes it over within 3 s (op=none)" "$W/fprintd.log"
 lock "$W/l7.txt" & lpid=$!
 sleep 1; raw "fake-touch good"; wait $lpid; rc=$?
 res $([ $rc = 0 ] && echo 1 || echo 0) "the next client claims and unlocks (exit $rc)" "$W/l7.txt"
+
+# one PAM conversation after the other (the lock screen's loop): the second takes the first's
+# authentication over, no authenticate() between them
+a0=$(auths)
+raw "fake-touch bad"
+T2_FP_BUS=session timeout 25 python3 "$HERE/hooks/screen-lock/t2_fp_unlock.py" --timeout 15 --tries 1 >"$W/l8.txt" 2>&1
+lock "$W/l9.txt" & lpid=$!
+sleep 1; raw "fake-touch good"; wait $lpid; rc=$?
+sleep 0.3
+[ $rc = 0 ] && [ $(( $(auths) - a0 )) = 1 ] && grep -q 'too-many' "$W/l8.txt"
+res $((! $?)) "two conversations (no match, then match) in one authenticate() ($(( $(auths) - a0 )))" "$W/l9.txt"
 
 echo "$pass passed, $fail failed"
 if [ $fail = 0 ]; then echo "PASS fprintd session"; else echo "FAIL fprintd session"; tail -30 "$W/fpd.log"; fi

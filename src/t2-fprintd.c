@@ -35,9 +35,11 @@
  * VerifyStop parks the running authentication for up to 3 s, and a VerifyStart
  * for the same user and finger within that time takes it over instead of a new
  * authenticate() (pam_fprintd and the lock screen restart at once). A touch
- * result that arrives while parked is delivered by that VerifyStart. Release,
- * another operation, another finger or the 3 s end the parked authentication
- * with a cancel. Touches without a verdict (too fast, poor image) are hints
+ * result that arrives while parked is delivered by that VerifyStart. Release
+ * (or the claimer leaving the bus) parks it the same way, so that the lock
+ * screen's next PAM conversation (a new claim) takes it over too. Another
+ * operation, another user or finger, or the 3 s (CLOCK_MONOTONIC: time asleep
+ * does not count) end the parked authentication with a cancel. Touches without a verdict (too fast, poor image) are hints
  * with done = false; a lockout ends the verify with "verify-unknown-error"
  * after the Lockout signal.
  *
@@ -498,7 +500,22 @@ static void release_claim(const char *why)
 	if (!dev.owner[0])
 		return;
 	LOG("device released by %s (%s)", dev.owner, why);
-	stop_action();
+	if (dev.hal_running && (dev.action == A_VERIFY || dev.parked)) {
+		/*
+		 * The lock screen runs one PAM conversation after the other (pam_fprintd's
+		 * max-tries, its timeout, a killed helper): the next one takes the HAL's
+		 * authentication over within PARK_MS, so the sensor stays armed in between,
+		 * also while the panel is off and the phone sleeps.
+		 */
+		dev.action = A_NONE;
+		dev.verify_done = false;
+		dev.parked = true;
+		dev.park_ms = now_ms();
+		set_finger_needed(false);
+		LOG("verify parked for the next client (%d ms)", PARK_MS);
+	} else {
+		stop_action();
+	}
 	dev.owner[0] = 0;
 	dev.user[0] = 0;
 }

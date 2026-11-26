@@ -5,7 +5,7 @@
 # PC test of the PAM stacks of titan2-fingerprint-pam (pam/t2-lockscreen, pam/passwd) with pam_t2fp.so and
 # t2-fp-pam-helper against the real t2-fprintd and t2-fpd (simulated HAL) on a private session
 # bus. The shipped service files are used as they are, with three test substitutions: the
-# faillock directories go to the work directory, unlock times are scaled to 3..18 s (faillock
+# faillock directories go to the work directory, unlock times are scaled to 3..24 s (faillock
 # counts whole seconds), base-account is pam_permit, and
 # pam_unix is pam_t2test.so with a password file. Driven by vm/pam-try (pam_start_confdir).
 #   dbus-run-session -- sh pam-stack-dry.sh      expected last line: PASS pam stacks
@@ -49,8 +49,8 @@ printf 'account required pam_permit.so\n' >"$W/conf/base-account"
 printf 'password required %s/pam_t2test.so pwfile=%s/pw\n' "$S" "$W" >"$W/conf/base-password"
 for f in t2-lockscreen passwd; do
 	sed -e "s#/var/lib/t2-lockscreen/faillock#$W/fl#g" \
-	    -e 's/unlock_time=30 /unlock_time=3 /; s/unlock_time=60 /unlock_time=6 /; s/unlock_time=120 /unlock_time=9 /' \
-	    -e 's/unlock_time=240 /unlock_time=12 /; s/unlock_time=480 /unlock_time=15 /; s/unlock_time=900 /unlock_time=18 /' \
+	    -e 's/unlock_time=30 /unlock_time=3 /; s/unlock_time=60 /unlock_time=8 /; s/unlock_time=120 /unlock_time=12 /' \
+	    -e 's/unlock_time=240 /unlock_time=16 /; s/unlock_time=480 /unlock_time=20 /; s/unlock_time=900 /unlock_time=24 /' \
 	    -e "s#pam_unix.so.*#$S/pam_t2test.so pwfile=$W/pw#" \
 	    -e "s#pam_t2fp.so#$S/pam_t2fp.so helper=$S/t2-fp-pam-helper session_bus#" "$S/pam/$f" >"$W/conf/$f"
 done
@@ -114,8 +114,8 @@ for i in 1 2 3 4 5; do sleep 4; try t2-lockscreen 1111 "" "$W/a7.txt"; done
 sleep 4
 try t2-lockscreen 2580 "" "$W/a8.txt"; rc=$?
 [ $rc = 1 ] && grep -q -E 'locked due to 10 failed|left to unlock' "$W/a8.txt"
-res $(ok) "10 wrong PINs: the second step holds longer than the first (scaled: 6 s vs 3 s)" "$W/a8.txt"
-sleep 3
+res $(ok) "10 wrong PINs: the second step holds longer than the first (scaled: 8 s vs 3 s)" "$W/a8.txt"
+sleep 5
 try t2-lockscreen 2580 "" "$W/a9.txt"
 res $(ok) "after the longer pause the right PIN unlocks" "$W/a9.txt"
 ls "$W/fl/1" "$W/fl/6" >"$W/fl.txt" 2>&1

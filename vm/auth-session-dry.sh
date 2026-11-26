@@ -151,13 +151,15 @@ T2_PIN=1234 fp pin verify >"$W/c5h.txt" 2>&1; rc=$?
 [ $rc = 0 ] && ! grep -q 'restarts its HAL' "$W/c5h.txt" && tail -c +$((o + 1)) "$W/fpd.log" | grep -q 'the HAL is kept' &&
 	{ pass=$((pass + 1)); echo "PASS PIN verify without failures: no restart"; } || { fail=$((fail + 1)); echo "FAIL PIN verify without failures"; cat "$W/c5h.txt"; }
 
-# 6. screen off during the session: cancel, authenticate() again, the same session goes on
+# 6. report mode, screen off during the session: cancel, authenticate() again, the session goes on
+raw "screen-mode report"
 o=$(off)
 ( sleep 0.7; raw "fake-touch bad"; sleep 0.5; raw "screen 0"; sleep 0.5; raw "fake-touch good" ) &
 bg=$!
 fp auth >"$W/c6.txt" 2>&1; rc=$?
 wait $bg
 raw "screen 1"
+raw "screen-mode hold"
 check "screen-off restart keeps the session" 0 $rc "$W/c6.txt" 'touch 1: no match' \
 	'screen off: the daemon started the authentication again' 'touch 2: MATCH'
 [ "$(auths_since "$o")" = 2 ] && tail -c +$((o + 1)) "$W/fpd.log" | grep -q 'again after the screen-off = 0' &&
