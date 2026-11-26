@@ -10,15 +10,20 @@ TrustKernel gatekeeper HAL are loaded in-process through
 TEE supplicant `teed` runs natively in a bionic chroot. On top sits an fprintd-compatible
 D-Bus service, so `fprintd-*` tools and `pam_fprintd` work.
 
-> **Status: work in progress, for developers.** On the phone the TEE client, the supplicant,
-> both HALs and the start of an enrollment work, and the sensor answers its initialisation
-> interrupts; a finger touch raises the interrupt and the HAL fetches the event, but the HAL
-> does not start a capture yet, so enrollment and matching are not working yet
-> (`t2-fp-touchtest` below collects what is needed).
+> **Status: work in progress, for developers.** On the phone the TEE client, the supplicant
+> and both HALs work, and with bionic_translation 0007 (a bionic library's `sem_getvalue`)
+> a touch reaches the HAL: enrollment completes and enrolled fingers match. Two problems
+> seen on the phone with one HAL session per command (some sessions failed to bring the
+> sensor up, and the match rate was low) led to the current design: `t2-fpd` keeps one HAL
+> session per boot, one authentication runs across all touches, and the sensor's lockout is
+> handled as the HAL keeps it. `t2-fpd` runs on the phone with bionic_translation 0008; the
+> one-session daemon, the open authentication session, the lockout handling and the lock
+> screen PAM stacks are tested on a PC against a simulated HAL, and their phone acceptance
+> (`t2-fp-sessiontest`, `t2-fp-matchtest -A`, the checks in
+> [docs/lock-screen.md](docs/lock-screen.md)) is still to be done.
 >
 > The setup below has been run on our phone step by step, but not yet end to end on a freshly
-> installed phone; please report what differs. The D-Bus service, PAM
-> path and screen-lock hook are tested on a PC against a simulated HAL.
+> installed phone; please report what differs.
 
 ## What is not here
 
@@ -32,8 +37,9 @@ your device. Secrets the TEE keeps (secure storage, password handles) stay on yo
 
 - **titan2-vendor-runtime** from [titan2-tools](https://github.com/Serlk/titan2-tools)
   (branch `main`, `tools/titan2-vendor-runtime`, Alpine package from
-  `tools/aports/titan2-vendor-runtime`) and **bionic_translation** with the patches in
-  `tools/titan2-vendor-runtime/patches/bionic_translation` of that repository.
+  `tools/aports/titan2-vendor-runtime`) and **bionic_translation** with the patches
+  0001-0008 in `tools/titan2-vendor-runtime/patches/bionic_translation` of that repository,
+  built as `bionic_translation-0_git20260317-r108` (the package pins exactly this release).
 - Kernel: [titan2-linux](https://github.com/Serlk/titan2-linux) branch `titan2` with the
   patches in `kernel/patches/` (`git am`; see [kernel/README.md](kernel/README.md)); config fragment
   `kernel/titan2-fingerprint.config`.
@@ -55,18 +61,21 @@ your device. Secrets the TEE keeps (secure storage, password handles) stay on yo
 
 | file | role |
 |---|---|
-| `src/t2-fp.c` | CLI that loads the fingerprint and gatekeeper HALs in-process (`probe`, `pin set/verify/clear`, `enroll`, `auth`, `list`, `remove`) |
-| `src/t2-fpd.c`, `openrc/t2-fpd` | the persistent HAL daemon (one HAL instance, a local socket for clients) |
+| `src/t2-fpd.c`, `openrc/t2-fpd` | the HAL daemon: one HAL session per boot, requests on a local socket, the authentication session and the lockout (below) |
+| `src/t2-fp.c` | CLI client of t2-fpd (`probe`, `pin set/verify/clear`, `enroll`, `auth`, `list`, `remove`, `status`, `cancel`, `screen 0\|1`); `t2-fp -B` is the stand-alone bring-up mode with the HALs in its own process |
 | `src/t2-fprintd.c`, `src/t2-fpctl.c`, `dbus/`, `files/t2-fpd.conf`, `openrc/t2-fprintd` | fprintd-compatible D-Bus front end of t2-fpd and its client |
 | `src/t2-fphal.[ch]` | HAL helpers shared by t2-fp and t2-fpd (on top of `t2-hal` of titan2-vendor-runtime) |
 | `src/fake_hal.[ch]`, `src/bionic_stub.c` | simulated HAL (`t2-fpd -F`) for PC tests |
 | `openrc/t2-teed` | the TrustKernel supplicant `teed` of the factory firmware in the bionic chroot |
 | `files/vendor-files.txt`, `files/fingerprint.props` | drop-ins for t2-vendor-setup: the file names and properties the stack needs |
-| `files/ff_config.json` | HAL configuration overrides for Linux (SPI1, poll events, no vndbinder); installed to `/usr/share/titan2-fingerprint/` — copy it into the HAL's data directory of the vendor root |
+| `files/ff_config.json`, `files/t2-fp-debuglog` | HAL configuration override with diagnostic log levels only (sensor-data and image dumps off); `t2-fp-debuglog on\|off\|status` installs it at `/data/vendor/focaltech/ff_config.json`, where the HAL reads it at its start, or removes it, and restarts t2-fpd |
 | `udev/90-titan2-fp.rules` | device permissions |
-| `pam/README.pam` | how to use `pam_fprintd` with t2-fprintd |
+| `pam/` | `pam_t2fp.so` + `t2-fp-pam-helper` and the lock screen stacks `t2-lockscreen`, `t2-lockscreen-fingerprint`, `passwd` (subpackage `titan2-fingerprint-pam`); [README.pam](pam/README.pam): the stacks, the migration and `pam_fprintd` with t2-fprintd for other services |
+| `docs/lock-screen.md` | how a screen locker uses the PIN and fingerprint services (the GNOME/KDE model) |
 | `hooks/screen-lock/` | optional fingerprint unlock for any screen locker with a GLib main loop ([README](hooks/screen-lock/README.md)) |
-| `files/t2-fp-touchtest` | one-shot touch-interrupt test on the phone with a verdict (`vm/touchtest-dry.sh` is its PC dry run) |
+| `files/t2-fp-touchtest` | touch chain test on the phone: each interrupt of the touch window followed from the IRQ to the HAL's result, with a verdict (`vm/touchtest-dry.sh` is its PC dry run) |
+| `src/t2-fp-semtest.c`, `src/semtest-module.c` | loader check without sensor or TEE: which object provides each `sem_*` import of a bionic library, and whether the counts agree |
+| `files/t2-fp-sessiontest`, `files/t2-fp-matchtest` | phone acceptance of the one-session daemon, and match measurements / the acceptance of the open session (`-A`); `vm/sessiontest-dry.sh`, `vm/matchtest-dry.sh` are their PC dry runs |
 | `vm/` | qemu harness: the real tkcore core with a fake secure world, a fake sensor device, the t2-fpd/t2-fprintd/PAM bench |
 | `include/hardware/` | AOSP HAL headers (Apache-2.0) |
 | `aports/titan2-fingerprint` | Alpine package |
@@ -75,8 +84,8 @@ your device. Secrets the TEE keeps (secure storage, password handles) stay on yo
 
 ```
 git clone https://github.com/Serlk/titan2-tools ../titan2-tools   # VENDOR_RUNTIME default
-make                    # needs bionic_translation-dev, dbus-dev
-make FAKE_ONLY=1        # t2-fpd without libdl_bio (simulated HAL): PC tests
+make                    # needs bionic_translation-dev, dbus-dev, linux-pam-dev
+make FAKE_ONLY=1        # t2-fpd and t2-fp without libdl_bio (simulated HAL): PC tests
 make dist               # tarball for aports/titan2-fingerprint, then abuild checksum
 ```
 
@@ -89,33 +98,99 @@ repository.
 
 1. Kernel, modules and DTB from titan2-linux branch `titan2` with `kernel/patches/` and
    `kernel/titan2-fingerprint.config` (kernel/README.md).
-2. `apk add titan2-fingerprint` (pulls titan2-vendor-runtime and bionic_translation).
+2. `apk add titan2-fingerprint` (pulls titan2-vendor-runtime and bionic_translation);
+   `titan2-fingerprint-pam` for the lock screen stacks (it replaces `/etc/pam.d/passwd`,
+   see pam/README.pam).
 3. Vendor root from your own partitions, e.g. mounted read-only under `/mnt/factory`:
    `t2-vendor-setup /mnt/factory` (uses every list in
    `/usr/share/titan2-vendor-runtime/files.d`).
 4. `rc-service t2-teed start`; check `dmesg | grep -E 'ff-a|tkcore'`, `/dev/tkcore_*`,
    `/var/log/t2-teed.log`.
-5. `t2-fp probe` (both HALs), `t2-fp pin set 1234` once (gatekeeper password handle in
-   `/data/system/gatekeeper/0.key` of the vendor root), then `t2-fp enroll` (asks the PIN,
-   verifies it against the pre-enroll challenge, enrolls with the signed token) and
-   `t2-fp auth`. `-p PIN` / `T2_PIN` avoid the prompt; `-U` tries an unsigned token without
-   gatekeeper; `-D` lists missing linker symbols instead of failing.
-6. Daemons: `rc-service t2-fpd start; rc-service t2-fprintd start`, then `fprintd-list`,
-   `fprintd-enroll`, `fprintd-verify` as usual.
+5. `t2-fp-semtest` (any user): all seven `provider: sem_...` lines must name
+   `libpthread_bio.so.0`, last line `PASSED`. Keep its output before and after a package
+   upgrade.
+6. `rc-service t2-fpd start` (it opens the HAL once and keeps it), then `t2-fp probe`,
+   `t2-fp pin set 1234` once (gatekeeper password handle in `/data/system/gatekeeper/0.key`
+   of the vendor root), `t2-fp enroll` (asks the PIN, verifies it against the pre-enroll
+   challenge, enrolls with the signed token) and `t2-fp auth`. `-p PIN` / `T2_PIN` avoid the
+   prompt; `-T` time-stamps every line; `t2-fp status` shows the daemon's state. Exit codes
+   of `auth`: 0 match, 3 no touch, 4 touches without a match, 6 no daemon, 7 the daemon keeps
+   the HAL closed until the next boot, 8 timed lockout, 9 PIN required.
+7. `rc-service t2-fprintd start`, then `fprintd-list`, `fprintd-enroll`, `fprintd-verify` as
+   usual.
 
 Trusted enrollment works as on Android: the PIN itself is stored nowhere. The handle file
 holds the secure user id, salt and HMAC; without it no new finger can be enrolled until
 `pin set` creates a new handle (new SID). Authentication never involves gatekeeper.
 
-### Touch test
+### One HAL session per boot
 
-`T2_PIN=PIN t2-fp-touchtest` (root, on the phone) runs an enrollment with a 10 s no-touch
-baseline and a 40 s "TOUCH THE SENSOR NOW" window, collects dmesg, the HAL log, status
-samples, pins and clocks into `/root/fp-touchtest-*` and prints a verdict (A: touch works …
-F: enrollment did not start). Driver knobs used by it: `trace_ioctl=1` logs every ioctl,
-`irq_trigger=` (0 device tree, 1 rising = default, 2 falling, 3 both),
-`/sys/class/misc/focaltech_fp/status` shows the IRQ count and the live INT/RST levels, and
-`echo 5 > /sys/class/misc/focaltech_fp/line_poll` samples the INT line every 5 ms.
+`t2-fpd` opens the HAL once after boot (driver init, power-up, trusted application, active
+group) and keeps it open. Enroll, authenticate, remove, enumerate and the PIN commands are
+requests on its socket (`/run/t2-fpd/hal.sock`) and end with a cancel inside that session;
+the sensor is not powered down between them, nor on panel off/on (only the driver's
+`screen` attribute is written) or suspend. The HAL is closed only when the daemon stops
+(`closed-manual` in `/run/t2-fpd/state`). A daemon starting again waits until the driver
+reports the supply off for 1 s (`-w`); after a crash or a lost HAL 30 s (`-W`), at most 3
+times per boot (`-M`), then the HAL stays closed until the reboot (`rm /run/t2-fpd/state`
+forgets the count). An operation the HAL cancels by itself is logged and counted
+(`unasked_cancel`), and the session is kept.
+
+### Authentication session
+
+One `auth` request is one `authenticate()` for all touches. The HAL rescans within a touch
+by itself and reports each touch once; after a touch without a match the session stays open.
+Per touch `t2-fp auth` prints `touch N: MATCH fid F`, `no match, try again`, `no match
+(insufficient), try again` or `no verdict (too fast), try again: not a failed attempt`, then
+`auth over: ...`. `-t SEC` is the session's time limit (default 30, 0 = none), `-N N` ends it
+after N touches without a match. When the panel goes off during a session, t2-fpd cancels,
+hands the panel state to the driver and starts the authentication again after `-o` ms (40;
+`-O 0` turns it off). The fprintd front end keeps the same session across fprintd's
+`VerifyStop`/`VerifyStart` (a `VerifyStart` for the same user and finger within 3 s takes
+the running authentication over), so pam_fprintd's `max-tries` and a locker's retries run
+in one sensor session.
+
+### Lockout
+
+The HAL's failure count lives in the HAL process only: it counts failed touches, a match
+resets it, and at every 5th failure it announces a lockout. `t2-fpd` mirrors the count and:
+
+- **timed** (5 and 10 failures): cancels the authentication, refuses new ones with
+  `err lockout SEC` until the HAL reports the lockout cleared (30 s); `t2-fp` exits 8;
+- **PIN required** at 15 failures since the last match (`-Q`): `t2-fp` exits 9, the D-Bus
+  front end signals `io.github.Serlk.Titan2.Fprint.Lockout(s kind, u seconds)` with kind
+  `pin`;
+- **the PIN** (`t2-fp pin verify`, or `ResetLockout(s pin)` on the D-Bus device object,
+  which the lock screen PAM stack calls after a right PIN) ends it: gatekeeper verifies the
+  PIN, and the daemon closes the HAL and starts itself again, so the new HAL counts from 0;
+- a lockout or the PIN requirement survives a crash or an operator restart of the daemon
+  (`/run/t2-fpd/lockout`).
+
+The test scripts never count a lockout as an attempt: they wait timed lockouts out and use
+`T2_PIN` only for the PIN requirement.
+
+### Tests on the phone
+
+- `T2_PIN=PIN t2-fp-touchtest` (root) runs an enrollment in the stand-alone mode with a
+  10 s no-touch baseline and a 40 s "TOUCH THE SENSOR NOW" window, collects dmesg, the HAL
+  log, status samples, pins and clocks into `/root/fp-touchtest-*`, follows each interrupt of
+  the touch window through its stages (`chain.txt`: IRQ, event mask read by the HAL, worker
+  woke, finger touched, image ready, result) and prints a verdict (A touch handled; B1 bit
+  read but the worker never woke, B1s with a failed semaphore check; B2 interrupt not
+  fetched; B3 worker woke, no answer from the sensor side; C line moves without IRQ; D/E
+  line never moves; F enrollment did not start). Driver knobs used by it: `trace_ioctl=1`,
+  `irq_trigger=` (0 device tree, 1 rising = default, 2 falling, 3 both),
+  `/sys/class/misc/focaltech_fp/status` (IRQ counts, live INT/RST levels, `irq_fetched`,
+  supply-off times), `irq_log`, and `echo 5 > /sys/class/misc/focaltech_fp/line_poll`.
+- `T2_PIN=PIN t2-fp-sessiontest` (root): 20 authentications with a panel off/on after the
+  5th and a suspend after the 10th, 5 enroll-then-cancel cycles and 5 daemon restarts;
+  PASS/FAIL per criterion (no failed sensor set-up in the kernel log, one driver init per
+  boot).
+- `[T2_PIN=PIN] t2-fp-matchtest` (root): 10 authentications with the diagnostic levels on;
+  per touch quality, area and score against the HAL's thresholds, template and calibration
+  saves. `-A`: 20 unlock attempts with up to 3 touches each; PASS when at least 65 % of the
+  touches match within the touch, 18 of 20 attempts unlock, no failed sensor set-up and at
+  least one template save.
 
 ## PC tests (no phone)
 
@@ -123,6 +198,20 @@ F: enrollment did not start). Driver knobs used by it: `trace_ioctl=1` logs ever
   t2-fprintd, the real fprintd clients, pam_fprintd through `vm/pam-try.c`, daemon restarts.
 - `dbus-run-session -- python3 hooks/screen-lock/test_t2_fp_unlock.py`: the unlock hook
   against a mock fprintd.
+- `sh vm/auth-session-dry.sh`: t2-fpd (simulated HAL with the lockout) and t2-fp: one
+  authentication across touches, time and touch limits, the lockouts, the PIN restart, the
+  panel-off restart.
+- `dbus-run-session -- sh vm/fprintd-session-dry.sh`: the lock screen path (hook, t2-fprintd,
+  t2-fpd): one authentication for three touches, the lockout signal, ResetLockout, a killed
+  claimer releasing the device.
+- `dbus-run-session -- sh vm/pam-stack-dry.sh`: the shipped PAM stacks with `pam_t2fp.so`
+  (faillock steps with scaled times, the sensor reset after a right PIN, the PIN sync of
+  `passwd`, the root part in `unshare -r`).
+- `sh vm/sessiontest-dry.sh ok|crc|reinit`, `sh vm/matchtest-dry.sh [accept|accept-pass|accept-pin]`,
+  `sh vm/touchtest-dry.sh A|B1|B1s|B2|B3|C|D|E|F|S`: the phone test scripts against fakes.
+
+The dry runs build from this checkout (`VENDOR_RUNTIME` as for `make`) and need a short
+`TMPDIR` (unix socket paths), e.g. `TMPDIR=/tmp`.
 - `vm/run.sh` in an aarch64 qemu VM: the real tkcore core (`drivers/tee/tkcore` of the
   kernel branch) behind a fake secure world and a fake sensor device, driving the real HAL
   from a vendor root you built from your own partitions.
@@ -132,9 +221,10 @@ F: enrollment did not start). Driver knobs used by it: `trace_ioctl=1` logs ever
 - This project is developed with the help of AI coding assistants (Anthropic Claude). Commits
   carry a `Co-Authored-By: Claude` trailer; every change is reviewed and tested on the device
   by the human maintainer (serlk), who is responsible for it.
-- The driver ABI of `focaltech_fp` follows FocalTech's GPL driver family; the HAL, the
-  trusted application and the TEE were not disassembled: the behaviour was learned from
-  logs and runtime traces on the device.
+- The driver ABI of `focaltech_fp` follows FocalTech's GPL driver family. The rest was
+  written from logs and runtime traces on the device and from clean-room behavioural
+  descriptions of the HAL (its session, lockout and configuration behaviour); no code of the
+  HAL, the trusted application or the TEE is reproduced or included.
 - This project is not affiliated with Unihertz, MediaTek, FocalTech or TrustKernel.
 
 ## License

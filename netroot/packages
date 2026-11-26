@@ -7,3 +7,4 @@
 # vendor-profile patches). The vendor root is built on the phone (t2-vendor-setup);
 # t2-teed is not enabled by default.
 titan2-fingerprint titan2-vendor-runtime bionic_translation
+# titan2-fingerprint-pam (optional): the lock screen PAM stacks; replaces /etc/pam.d/passwd

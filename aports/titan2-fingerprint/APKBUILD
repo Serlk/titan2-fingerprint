@@ -4,17 +4,25 @@
 #
 # Titan 2 fingerprint reader on mainline: the FocalTech HAL of the phone's own firmware
 # loaded through bionic_translation (t2-fp, t2-fpd, t2-fprintd), and the TrustKernel
-# supplicant service (t2-teed). Contains no vendor files. Source: this repository
-# (`make dist`, then `abuild checksum`).
+# supplicant service (t2-teed); subpackage -pam: the lock screen PAM stacks. Contains no
+# vendor files. Source: this repository (`make dist`, then `abuild checksum`).
 pkgname=titan2-fingerprint
-pkgver=0.3
+pkgver=0.4
 pkgrel=0
 pkgdesc="Unihertz Titan 2 fingerprint: FocalTech HAL in-process, TEE supplicant, fprintd-compatible D-Bus service"
 url="https://github.com/Serlk/titan2-fingerprint"
 arch="aarch64"
 license="GPL-2.0-or-later"
-depends="titan2-vendor-runtime bionic_translation openrc dbus"
-makedepends="titan2-vendor-runtime-dev bionic_translation-dev dbus-dev"
+# The loader is pinned to the release built with the patches 0001-0008 of titan2-tools
+# (tools/titan2-vendor-runtime/patches/bionic_translation; pkgrel = 100 + the number of
+# patches): Alpine's own newer snapshot sorts above it and lacks them, and without 0007 a
+# touch never reaches the HAL's worker thread, without 0008 t2-fpd dies with SIGBUS.
+# Bump both lines with every new loader patch.
+depends="titan2-vendor-runtime bionic_translation=0_git20260317-r108 openrc dbus"
+makedepends="titan2-vendor-runtime-dev bionic_translation-dev=0_git20260317-r108 dbus-dev linux-pam-dev"
+# the lock screen's PAM side: /etc/pam.d/t2-lockscreen (PIN = account password, pam_faillock),
+# t2-lockscreen-fingerprint (pam_fprintd), passwd (the PIN sync), pam_t2fp.so and its helper
+subpackages="$pkgname-pam:_pam"
 options="!check"
 source="titan2-fingerprint.tar.gz"
 builddir="$srcdir/titan2-fingerprint"
@@ -25,6 +33,15 @@ build() {
 
 package() {
 	make VENDOR_RUNTIME=/usr/share/titan2-vendor-runtime/src DESTDIR="$pkgdir" PREFIX=/usr install
+}
+
+_pam() {
+	pkgdesc="Titan 2 lock screen PAM: PIN = account password with pam_faillock, fingerprint via pam_fprintd, sensor lockout reset and gatekeeper PIN sync (pam_t2fp)"
+	# shadow: the PAM-aware setuid passwd (busybox's does not use PAM)
+	depends="$pkgname=$pkgver-r$pkgrel linux-pam fprintd-pam shadow"
+	amove etc/pam.d/t2-lockscreen etc/pam.d/t2-lockscreen-fingerprint etc/pam.d/passwd \
+		usr/lib/security/pam_t2fp.so usr/libexec/titan2-fingerprint/t2-fp-pam-helper \
+		var/lib/t2-lockscreen
 }
 
 sha512sums="

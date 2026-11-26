@@ -8,6 +8,11 @@ modules.order
 /t2-fpd
 /t2-fprintd
 /t2-fpctl
+/t2-fp-semtest
+/libt2semtest.so
+/pam_t2fp.so
+/t2-fp-pam-helper
+/semtest-stub/
 /aports/*/*.tar.gz
 __pycache__/
 *.pyc
