@@ -1,0 +1,699 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: serlk <22211586+Serlk@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 04:06:11 +0300
+Subject: [PATCH 6/7] Input: focaltech_fp - Session, wakeup and power-down
+ fixes
+
+- Separate wakeup sources for the 2 s window every finger interrupt opens
+  for the HAL and for the hold the HAL takes itself
+  (FF_IOC_WAKELOCK_ACQUIRE/RELEASE), so neither ends the other.
+- FF_IOC_GET_EVENT_INFO puts undelivered event bits back on a failed copy
+  instead of losing the interrupt.
+- A pending finger interrupt is dropped at both ends of a session, so it
+  does not show up as the first event (a touch) of the next one.
+- FF_IOC_FREE_DRIVER returns the error of a failed power-down and keeps
+  the state the hardware is in; it waits 10 ms after the supply is off.
+- The supply stays off for a minimum time before it is switched on
+  again.
+- "irq_log" records what became of every finger interrupt (fetched,
+  pending, dropped).
+- Experiment, off by default: int_nopull_off=1 selects the optional
+  pinctrl state ff_pins_irq_nopull while the supply is off.
+- The HAL's key events (FF_IOC_REPORT_KEY_EVENT) are no longer injected
+  as input events by default: the HAL sends one on every press and
+  release of the sensor in its key-events-only mode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/input/misc/focaltech_fp.c | 391 +++++++++++++++++++++++++-----
+ 1 file changed, 336 insertions(+), 55 deletions(-)
+
+diff --git a/drivers/input/misc/focaltech_fp.c b/drivers/input/misc/focaltech_fp.c
+index b4ead6e41e85..e9edb48c5f27 100644
+--- a/drivers/input/misc/focaltech_fp.c
++++ b/drivers/input/misc/focaltech_fp.c
+@@ -7,9 +7,10 @@
+  * matching never touch Linux. This driver owns what the FocalTech HAL asks of the kernel:
+  *   - the reset line (pinctrl states ff_pins_reset_high / ff_pins_reset_low),
+  *   - the finger-detect interrupt (GPIO, ff_pins_irq_as_int), reported as a
+- *     poll()/fasync/uevent event and kept alive with a wakeup source,
++ *     poll()/fasync/uevent event and kept alive with a wakeup source of its
++ *     own, apart from the one the HAL holds over an operation,
+  *   - an optional supply ("vdd"),
+- *   - navigation key events the HAL asks to inject,
++ *   - navigation key events the HAL asks to inject (only with key_events=1),
+  *   - the control ioctls of /dev/focaltech_fp (focaltech_fp.h).
+  *
+  * The ioctl ABI follows the FocalTech ff_ctl driver (GPL-2.0-or-later,
+@@ -56,6 +57,8 @@
+ #define FF_FEATURE_VER	0x0101
+ /* the factory device tree: spi1 child "focaltech,fpspi", spi-max-frequency 6 MHz */
+ #define FF_SPI_CLK_HZ	6000000
++/* how long one interrupt keeps the system awake for the HAL to pick it up */
++#define FF_IRQ_HOLD_MS	2000
+ 
+ /*
+  * Edge the finger interrupt fires on: 0 keeps the type of the DT interrupt
+@@ -81,6 +84,39 @@ static unsigned int level_rearm_ms = 20;
+ module_param(level_rearm_ms, uint, 0644);
+ MODULE_PARM_DESC(level_rearm_ms, "Level IRQ: unmask this many ms after GET_EVENT_INFO (x10 without it)");
+ 
++/*
++ * The shortest time the supply stays off before it is switched on again. The
++ * HAL's own re-power waits 100 ms; a new session that follows a closed one
++ * within a few ms (FREE_DRIVER, then INIT_DRIVER and ENABLE_POWER of the next
++ * HAL instance) would otherwise power the chip up before it has lost its state.
++ */
++static unsigned int min_off_ms = 100;
++module_param(min_off_ms, uint, 0644);
++MODULE_PARM_DESC(min_off_ms, "Keep the sensor supply off for at least this many ms before the next power-on");
++
++/*
++ * Experiment, off by default: while the supply is off, switch the INT pad from
++ * its pull-up to a no-pull input (pinctrl state ff_pins_irq_nopull), so that
++ * the unpowered chip gets no current through that pad, and put the pull-up
++ * back right before the next power-on. Takes effect at the next supply off.
++ */
++static bool int_nopull_off;
++module_param(int_nopull_off, bool, 0644);
++MODULE_PARM_DESC(int_nopull_off, "Experiment: INT without pull while the sensor supply is off");
++
++/*
++ * FF_IOC_REPORT_KEY_EVENT. With its gesture mode "key events only" the HAL
++ * asks the driver to inject a key on every press and release of the sensor
++ * (code 249 on the Titan 2). The driver this HAL was configured for answers
++ * the request with -EINVAL, so no such key ever reaches the system and the
++ * HAL lives with the error. Do the same by default: a key event on every
++ * touch of the sensor is not something user space here expects. Set to
++ * inject the keys the HAL asks for.
++ */
++static bool key_events;
++module_param(key_events, bool, 0644);
++MODULE_PARM_DESC(key_events, "Inject the key events the HAL reports (default off: FF_IOC_REPORT_KEY_EVENT fails with -EINVAL)");
++
+ static bool trace_ioctl;
+ module_param(trace_ioctl, bool, 0644);
+ MODULE_PARM_DESC(trace_ioctl, "Log every ioctl of /dev/focaltech_fp with its argument and result");
+@@ -101,11 +137,22 @@ struct ff_dev {
+ 	struct pinctrl_state *rst_high;
+ 	struct pinctrl_state *rst_low;
+ 	struct pinctrl_state *irq_int;
++	struct pinctrl_state *irq_nopull;	/* optional, int_nopull_off */
++	bool int_released;		/* INT is in irq_nopull until the next power-on */
+ 	struct regulator *vdd;
+ 	struct gpio_desc *irq_gpio;	/* optional, read-back only */
+ 	struct gpio_desc *rst_gpio;	/* optional, read-back only */
+ 	struct input_dev *input;
+-	struct wakeup_source *ws;
++	/*
++	 * Two holds with separate lifetimes: every interrupt keeps the system
++	 * up for FF_IRQ_HOLD_MS so that the HAL gets to run, and the HAL holds
++	 * it over an operation (FF_IOC_WAKELOCK_ACQUIRE/RELEASE). On one shared
++	 * source the interrupt's timer would end the HAL's hold, and the HAL's
++	 * release would cut the interrupt's window short.
++	 */
++	struct wakeup_source *ws_irq;
++	struct wakeup_source *ws_hal;
++	struct file *ws_hal_owner;	/* the open file that took ws_hal */
+ 	struct work_struct uevent_work;
+ 	wait_queue_head_t wq;
+ 	struct fasync_struct *async;
+@@ -118,6 +165,11 @@ struct ff_dev {
+ 	bool irq_wake;
+ 	bool inited;
+ 	bool power_on;
++	bool vdd_off_known;		/* vdd_off_at is valid: we switched the supply off */
++	ktime_t vdd_off_at;		/* boottime of the last supply off */
++	s64 last_off_ms;		/* how long it was off before the last power-on, -1 unknown */
++	int int_at_on;			/* INT and RST levels sampled right before that power-on */
++	int rst_at_on;
+ 	bool cfg_valid;
+ 	struct ff_driver_config cfg;
+ 	int log_level;
+@@ -130,10 +182,14 @@ struct ff_dev {
+ #define FF_IRQ_LOG	32
+ 	struct {
+ 		s64 us;			/* boottime */
++		s64 fetch_us;		/* boottime of the read that returned it, see below */
+ 		int line;		/* INT level in the handler */
+ 		unsigned int events;	/* pending events after this IRQ */
+ 	} irq_log[FF_IRQ_LOG];
++#define FF_IRQ_PENDING	0		/* fetch_us: not fetched yet */
++#define FF_IRQ_DROPPED	-1		/* fetch_us: discarded at a session boundary */
+ 	unsigned int irq_log_n;
++	unsigned int irq_settled;	/* interrupts up to this number are fetched or dropped */
+ 	unsigned int poll_calls;
+ 	unsigned int poll_ready;
+ 	struct delayed_work line_work;
+@@ -143,6 +199,9 @@ struct ff_dev {
+ 	unsigned int line_high_samples;
+ 	unsigned int line_samples;
+ 	atomic_t irq_count;
++	unsigned int session;		/* INIT_DRIVER count */
++	unsigned int irq_fetched;	/* GET_EVENT_INFO calls that returned the interrupt bit */
++	unsigned int irq_dropped;	/* interrupt events discarded at a session boundary */
+ 	ktime_t irq_last;
+ 	int irq_last_line;
+ 	bool rst_level;
+@@ -151,6 +210,13 @@ struct ff_dev {
+ 	int last_ioctl_ret;
+ };
+ 
++static void ff_wake(struct ff_dev *ff)
++{
++	wake_up_interruptible(&ff->wq);
++	if (ff->async)
++		kill_fasync(&ff->async, SIGIO, POLL_IN);
++}
++
+ static void ff_post_event(struct ff_dev *ff, unsigned int ev)
+ {
+ 	unsigned long flags;
+@@ -158,37 +224,63 @@ static void ff_post_event(struct ff_dev *ff, unsigned int ev)
+ 	spin_lock_irqsave(&ff->evlock, flags);
+ 	ff->events |= ev;
+ 	spin_unlock_irqrestore(&ff->evlock, flags);
+-	wake_up_interruptible(&ff->wq);
+-	if (ff->async)
+-		kill_fasync(&ff->async, SIGIO, POLL_IN);
++	ff_wake(ff);
++}
++
++/*
++ * Settle the interrupts after irq_settled up to number @upto: @how is the
++ * boottime of the GET_EVENT_INFO that returned their (shared) event bit, or
++ * FF_IRQ_DROPPED. Entries the log no longer holds are skipped.
++ */
++static void ff_settle_irqs(struct ff_dev *ff, unsigned int upto, s64 how)
++{
++	unsigned long flags;
++	unsigned int n, total;
++
++	spin_lock_irqsave(&ff->evlock, flags);
++	total = atomic_read(&ff->irq_count);
++	n = ff->irq_settled + 1;
++	if (total >= FF_IRQ_LOG && n < total - FF_IRQ_LOG + 1)
++		n = total - FF_IRQ_LOG + 1;
++	for (; n <= upto; n++)
++		ff->irq_log[(n - 1) % FF_IRQ_LOG].fetch_us = how;
++	if (upto > ff->irq_settled)
++		ff->irq_settled = upto;
++	spin_unlock_irqrestore(&ff->evlock, flags);
+ }
+ 
+ static irqreturn_t ff_irq(int irq, void *data)
+ {
+ 	struct ff_dev *ff = data;
+-
+-	unsigned int n;
++	unsigned long flags;
++	unsigned int n, ev;
++	ktime_t now;
++	int line;
+ 
+ 	if (ff->irq_level && !test_and_set_bit(0, &ff->lvl_masked)) {
+ 		disable_irq_nosync(irq);
+ 		schedule_delayed_work(&ff->rearm_work,
+ 				      msecs_to_jiffies(10 * level_rearm_ms));
+ 	}
++	now = ktime_get_boottime();
++	line = ff->irq_gpio ? gpiod_get_value(ff->irq_gpio) : -1;
++	/* the count, the event bit and the log entry change together */
++	spin_lock_irqsave(&ff->evlock, flags);
+ 	n = atomic_inc_return(&ff->irq_count);
+-	ff->irq_last = ktime_get_boottime();
+-	ff->irq_last_line = ff->irq_gpio ? gpiod_get_value(ff->irq_gpio) : -1;
+-	/* the HAL has 2 s to grab its own wakelock (FF_IOC_WAKELOCK_ACQUIRE) */
+-	pm_wakeup_ws_event(ff->ws, 2000, false);
+-	ff_post_event(ff, FF_POLLEVT_INTERRUPT);
+-	n = (n - 1) % FF_IRQ_LOG;
+-	ff->irq_log[n].us = ktime_to_us(ff->irq_last);
+-	ff->irq_log[n].line = ff->irq_last_line;
+-	ff->irq_log[n].events = READ_ONCE(ff->events);
++	ff->irq_last = now;
++	ff->irq_last_line = line;
++	ff->events |= FF_POLLEVT_INTERRUPT;
++	ev = ff->events;
++	ff->irq_log[(n - 1) % FF_IRQ_LOG].us = ktime_to_us(now);
++	ff->irq_log[(n - 1) % FF_IRQ_LOG].fetch_us = FF_IRQ_PENDING;
++	ff->irq_log[(n - 1) % FF_IRQ_LOG].line = line;
++	ff->irq_log[(n - 1) % FF_IRQ_LOG].events = ev;
+ 	ff->irq_log_n++;
++	spin_unlock_irqrestore(&ff->evlock, flags);
++	pm_wakeup_ws_event(ff->ws_irq, FF_IRQ_HOLD_MS, false);
++	ff_wake(ff);
+ 	if (trace_ioctl)
+-		dev_info_ratelimited(ff->dev, "IRQ #%u line %d events 0x%x\n",
+-				     atomic_read(&ff->irq_count), ff->irq_last_line,
+-				     READ_ONCE(ff->events));
++		dev_info_ratelimited(ff->dev, "IRQ #%u line %d events 0x%x\n", n, line, ev);
+ 	if (ff->event_type == FF_EVENT_NETLINK || ff->event_type == FF_EVENT_NONE)
+ 		schedule_work(&ff->uevent_work);
+ 	return IRQ_HANDLED;
+@@ -281,21 +373,75 @@ static void ff_rearm_work(struct work_struct *work)
+ 	mutex_unlock(&ff->lock);
+ }
+ 
++/* how long the supply has been off, in ms; -1 when it is on or we never switched it off */
++static s64 ff_off_ms(struct ff_dev *ff)
++{
++	if (ff->power_on || !ff->vdd_off_known)
++		return -1;
++	return ktime_ms_delta(ktime_get_boottime(), ff->vdd_off_at);
++}
++
++/*
++ * Every supply change goes through here (ENABLE_POWER, DISABLE_POWER,
++ * FREE_DRIVER, remove). Switching on waits out the rest of min_off_ms, and
++ * says once per power-on how long the chip was off. Called with ff->lock held.
++ */
+ static int ff_set_power(struct ff_dev *ff, bool on)
+ {
+-	int ret = 0;
++	s64 off = -1;
++	int ret;
+ 
+ 	if (!ff->vdd || on == ff->power_on)
+ 		return 0;
+-	if (on)
+-		ret = regulator_enable(ff->vdd);
+-	else
++	if (!on) {
+ 		ret = regulator_disable(ff->vdd);
+-	if (ret)
+-		dev_err(ff->dev, "regulator %s: %d\n", on ? "enable" : "disable", ret);
++		if (ret) {
++			dev_err(ff->dev, "regulator disable: %d\n", ret);
++			return ret;
++		}
++		ff->vdd_off_at = ktime_get_boottime();
++		ff->vdd_off_known = true;
++		ff->power_on = false;
++		if (READ_ONCE(int_nopull_off)) {
++			if (!ff->irq_nopull)
++				dev_warn_once(ff->dev, "int_nopull_off: no pinctrl state ff_pins_irq_nopull\n");
++			else if (!pinctrl_select_state(ff->pctl, ff->irq_nopull))
++				ff->int_released = true;
++		}
++		return 0;
++	}
++	if (ff->vdd_off_known) {
++		unsigned int min = READ_ONCE(min_off_ms);
++
++		off = ff_off_ms(ff);
++		if (off < min) {
++			msleep(min - off);
++			off = ff_off_ms(ff);
++		}
++	}
++	ff->int_at_on = ff->irq_gpio ? gpiod_get_value(ff->irq_gpio) : -1;
++	ff->rst_at_on = ff->rst_gpio ? gpiod_get_value(ff->rst_gpio) : -1;
++	if (ff->int_released) {
++		ret = pinctrl_select_state(ff->pctl, ff->irq_int);
++		if (ret) {
++			dev_err(ff->dev, "pinctrl irq state: %d\n", ret);
++			return ret;
++		}
++		ff->int_released = false;
++	}
++	ret = regulator_enable(ff->vdd);
++	if (ret) {
++		dev_err(ff->dev, "regulator enable: %d\n", ret);
++		return ret;
++	}
++	ff->power_on = true;
++	ff->last_off_ms = off;
++	if (off >= 0)
++		dev_info(ff->dev, "VDD on after %lld ms off (session %u)\n", off, ff->session);
+ 	else
+-		ff->power_on = on;
+-	return ret;
++		dev_info(ff->dev, "VDD on, not switched off since the driver loaded (session %u)\n",
++			 ff->session);
++	return 0;
+ }
+ 
+ static int ff_reset_level(struct ff_dev *ff, bool high)
+@@ -381,11 +527,37 @@ static int ff_register_input(struct ff_dev *ff)
+ 	return 0;
+ }
+ 
++/*
++ * A session runs from INIT_DRIVER to FREE_DRIVER. A finger interrupt nobody
++ * fetched belongs to the session it arrived in: carried over, the next
++ * session would take it for a touch that never happened in it. Screen events
++ * describe a state, not a moment, and stay. Called with the IRQ disabled.
++ */
++static void ff_drop_irq_event(struct ff_dev *ff, const char *when)
++{
++	unsigned long flags;
++	unsigned int ev;
++
++	spin_lock_irqsave(&ff->evlock, flags);
++	ev = ff->events & FF_POLLEVT_INTERRUPT;
++	ff->events &= ~FF_POLLEVT_INTERRUPT;
++	spin_unlock_irqrestore(&ff->evlock, flags);
++	ff_settle_irqs(ff, atomic_read(&ff->irq_count), FF_IRQ_DROPPED);
++	/* nobody is left to pick it up: the interrupt's hold has no purpose */
++	__pm_relax(ff->ws_irq);
++	if (!ev)
++		return;
++	ff->irq_dropped++;
++	dev_info(ff->dev, "session %u %s: pending finger interrupt (#%d) not fetched, dropped\n",
++		 ff->session, when, atomic_read(&ff->irq_count));
++}
++
+ static int ff_init_driver(struct ff_dev *ff)
+ {
+ 	int ret;
+ 
+-	ret = pinctrl_select_state(ff->pctl, ff->irq_int);
++	/* with int_nopull_off the pull-up comes back at the power-on, not here */
++	ret = ff->int_released ? 0 : pinctrl_select_state(ff->pctl, ff->irq_int);
+ 	if (ret) {
+ 		dev_err(ff->dev, "pinctrl irq state: %d\n", ret);
+ 		return ret;
+@@ -408,6 +580,8 @@ static int ff_init_driver(struct ff_dev *ff)
+ 		else
+ 			ff->irq_wake = true;
+ 	}
++	ff->session++;
++	ff_drop_irq_event(ff, "start");
+ 	ff_set_irq(ff, true);
+ 	/*
+ 	 * No screen event here: the HAL handles events only once its TA session
+@@ -415,20 +589,37 @@ static int ff_init_driver(struct ff_dev *ff)
+ 	 * compositor reports the panel state through the sysfs "screen" file.
+ 	 */
+ 	ff->inited = true;
+-	dev_info(ff->dev, "driver initialized (irq %d)\n", ff->irq);
++	dev_info(ff->dev, "driver initialized (irq %d, session %u)\n", ff->irq, ff->session);
+ 	return 0;
+ }
+ 
++/*
++ * Every step records what it did (irq_enabled, irq_wake, rst_level, power_on),
++ * so the function can be run again. When the supply does not switch off, the
++ * error is returned and the driver stays "inited" with power_on set: that is
++ * the state the hardware is in, and FREE_DRIVER can be repeated.
++ */
+ static int ff_free_driver(struct ff_dev *ff)
+ {
++	bool was_on = ff->power_on;
++	int ret = 0;
++
+ 	ff_set_irq(ff, false);
++	ff_drop_irq_event(ff, "end");
+ 	if (ff->irq_wake) {
+ 		disable_irq_wake(ff->irq);
+ 		ff->irq_wake = false;
+ 	}
+-	/* as the FocalTech driver: reset low, 5 ms, supply off */
+-	if (ff->power_on)
+-		ff_power_sequence(ff, false);
++	/* as the FocalTech driver: reset low, 5 ms, supply off, 10 ms */
++	if (was_on)
++		ret = ff_power_sequence(ff, false);
++	if (was_on && !ret)
++		msleep(10);
++	if (ret) {
++		dev_err(ff->dev, "session %u end: power-off failed: %d (power %d, reset %d)\n",
++			ff->session, ret, ff->power_on, ff->rst_level);
++		return ret;
++	}
+ 	ff->inited = false;
+ 	return 0;
+ }
+@@ -475,6 +666,10 @@ static long ff_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 	mutex_lock(&ff->lock);
+ 	switch (cmd) {
+ 	case FF_IOC_INIT_DRIVER:
++		/*
++		 * A session left open is closed first. If its power-off fails,
++		 * the supply simply stays on, which INIT_DRIVER allows anyway.
++		 */
+ 		if (ff->inited)
+ 			ff_free_driver(ff);
+ 		ret = ff_init_driver(ff);
+@@ -521,6 +716,10 @@ static long ff_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 	case FF_IOC_REPORT_KEY_EVENT: {
+ 		struct ff_key_event kev;
+ 
++		if (!READ_ONCE(key_events)) {
++			ret = -EINVAL;
++			break;
++		}
+ 		if (copy_from_user(&kev, uarg, sizeof(kev))) {
+ 			ret = -EFAULT;
+ 			break;
+@@ -554,15 +753,20 @@ static long ff_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 		ff->vendor_info[sizeof(ff->vendor_info) - 1] = '\0';
+ 		break;
+ 	case FF_IOC_WAKELOCK_ACQUIRE:
+-		if (copy_from_user(&val, uarg, sizeof(val)))
++		if (copy_from_user(&val, uarg, sizeof(val))) {
+ 			ret = -EFAULT;
+-		else if (val)
+-			pm_wakeup_ws_event(ff->ws, val, false);
++			break;
++		}
++		/* a timeout in ms, 0 = until released */
++		if (val)
++			pm_wakeup_ws_event(ff->ws_hal, val, false);
+ 		else
+-			__pm_stay_awake(ff->ws);
++			__pm_stay_awake(ff->ws_hal);
++		ff->ws_hal_owner = filp;
+ 		break;
+ 	case FF_IOC_WAKELOCK_RELEASE:
+-		__pm_relax(ff->ws);
++		__pm_relax(ff->ws_hal);
++		ff->ws_hal_owner = NULL;
+ 		break;
+ 	case FF_IOC_UNPROBE:
+ 		break;
+@@ -605,16 +809,32 @@ static long ff_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 			ret = -EFAULT;
+ 		break;
+ 	case FF_IOC_GET_EVENT_INFO: {
++		unsigned int upto;
+ 		int ev;
+ 
+ 		spin_lock_irqsave(&ff->evlock, flags);
+ 		ev = ff->events;
+ 		ff->events = 0;
++		upto = atomic_read(&ff->irq_count);
+ 		spin_unlock_irqrestore(&ff->evlock, flags);
+-		if (copy_to_user(uarg, &ev, sizeof(ev)))
+-			ret = -EFAULT;
+ 		/* the traced value: what the HAL got (0 = woke without an event) */
+ 		val = ev;
++		if (copy_to_user(uarg, &ev, sizeof(ev))) {
++			/*
++			 * Not delivered: put the events back, next to whatever
++			 * arrived meanwhile, so that poll() stays ready and a
++			 * retry gets them all.
++			 */
++			spin_lock_irqsave(&ff->evlock, flags);
++			ff->events |= ev;
++			spin_unlock_irqrestore(&ff->evlock, flags);
++			ret = -EFAULT;
++			break;
++		}
++		if (ev & FF_POLLEVT_INTERRUPT) {
++			ff->irq_fetched++;
++			ff_settle_irqs(ff, upto, ktime_to_us(ktime_get_boottime()));
++		}
+ 		if (test_bit(0, &ff->lvl_masked))
+ 			mod_delayed_work(system_wq, &ff->rearm_work,
+ 					 msecs_to_jiffies(level_rearm_ms));
+@@ -630,8 +850,9 @@ static long ff_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 	ff->last_ioctl_ret = ret;
+ 	mutex_unlock(&ff->lock);
+ 	if (trace_ioctl && cmd == FF_IOC_GET_EVENT_INFO)
+-		dev_info(ff->dev, "ioctl %s -> %d events 0x%x (irq_count %d)\n",
+-			 ff_ioctl_name(cmd), ret, val, atomic_read(&ff->irq_count));
++		dev_info(ff->dev, "ioctl %s -> %d events 0x%x%s (irq_count %d)\n",
++			 ff_ioctl_name(cmd), ret, val, ret ? " kept" : "",
++			 atomic_read(&ff->irq_count));
+ 	else if (trace_ioctl)
+ 		dev_info(ff->dev, "ioctl %s (0x%08x) arg 0x%lx -> %d\n",
+ 			 ff_ioctl_name(cmd), cmd, arg, ret);
+@@ -665,6 +886,15 @@ static int ff_fasync(int fd, struct file *filp, int on)
+ 
+ static int ff_release(struct inode *inode, struct file *filp)
+ {
++	struct ff_dev *ff = container_of(filp->private_data, struct ff_dev, misc);
++
++	/* a holder that goes away without releasing must not keep the system up */
++	mutex_lock(&ff->lock);
++	if (ff->ws_hal_owner == filp) {
++		__pm_relax(ff->ws_hal);
++		ff->ws_hal_owner = NULL;
++	}
++	mutex_unlock(&ff->lock);
+ 	return ff_fasync(-1, filp, 0);
+ }
+ 
+@@ -704,13 +934,26 @@ static DEVICE_ATTR_RO(vendor_info);
+  * "status" (debug): driver state, interrupt count and the live levels of the
+  * INT and RST pads (DT irq-gpios / reset-gpios, read-back only; -1 = not
+  * described). Read it with a finger on and off the sensor to see whether the
+- * chip drives INT at all.
++ * chip drives INT at all. hold_irq / hold_hal: whether the interrupt's and the
++ * HAL's wakeup source are active right now. session: INIT_DRIVER count;
++ * irq_fetched: reads of the event mask that carried the interrupt bit (several
++ * interrupts can share one); irq_dropped: interrupt events discarded
++ * unfetched at a session boundary. vdd_off_ms: how long the supply has been
++ * off (-1: it is on, or was never switched off by us); off_before_on_ms: how
++ * long it was off before the last power-on; off_int_line / off_rst_line: the
++ * pad levels while the supply is off (-1 while it is on) - INT high there
++ * means the pad is held up from our side, through its pull-up, with the chip
++ * unpowered; int_at_on / rst_at_on: the same levels sampled right before the
++ * last power-on.
+  */
+ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
+ 			   char *buf)
+ {
+ 	struct ff_dev *ff = dev_get_drvdata(dev);
+ 	s64 last_ms = ff->irq_last ? ktime_to_ms(ff->irq_last) : -1;
++	int int_line = ff->irq_gpio ? gpiod_get_value(ff->irq_gpio) : -1;
++	int rst_line = ff->rst_gpio ? gpiod_get_value(ff->rst_gpio) : -1;
++	bool off = ff->vdd && !ff->power_on;
+ 
+ 	return sysfs_emit(buf,
+ 			  "inited %d power %d irq %d enabled %d wake %d trigger 0x%x\n"
+@@ -719,21 +962,37 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
+ 			  "event_type %d events 0x%x\n"
+ 			  "ioctls %u last_nr 0x%02x last_ret %d\n"
+ 			  "line_poll_ms %u line_rises %u line_falls %u line_high %u/%u\n"
+-			  "poll_calls %u poll_ready %u level %d lvl_masked %lu\n",
++			  "poll_calls %u poll_ready %u level %d lvl_masked %lu\n"
++			  "hold_irq %d hold_hal %d\n"
++			  "session %u irq_fetched %u irq_dropped %u\n"
++			  "vdd_off_ms %lld off_before_on_ms %lld min_off_ms %u\n"
++			  "off_int_line %d off_rst_line %d int_at_on %d rst_at_on %d\n"
++			  "int_nopull_off %d int_released %d\n",
+ 			  ff->inited, ff->power_on, ff->irq, ff->irq_enabled,
+ 			  ff->irq_wake, irq_get_trigger_type(ff->irq),
+ 			  atomic_read(&ff->irq_count), last_ms, ff->irq_last_line,
+-			  ff->irq_gpio ? gpiod_get_value(ff->irq_gpio) : -1,
+-			  ff->rst_gpio ? gpiod_get_value(ff->rst_gpio) : -1,
++			  int_line, rst_line,
+ 			  ff->rst_level, ff->event_type, READ_ONCE(ff->events),
+ 			  ff->ioctl_count, ff->last_ioctl_nr, ff->last_ioctl_ret,
+ 			  line_poll_ms, ff->line_rises, ff->line_falls,
+ 			  ff->line_high_samples, ff->line_samples,
+-			  ff->poll_calls, ff->poll_ready, ff->irq_level, ff->lvl_masked);
++			  ff->poll_calls, ff->poll_ready, ff->irq_level, ff->lvl_masked,
++			  ff->ws_irq->active, ff->ws_hal->active,
++			  ff->session, ff->irq_fetched, ff->irq_dropped,
++			  ff_off_ms(ff), ff->last_off_ms, min_off_ms,
++			  off ? int_line : -1, off ? rst_line : -1,
++			  ff->int_at_on, ff->rst_at_on,
++			  int_nopull_off, ff->int_released);
+ }
+ static DEVICE_ATTR_RO(status);
+ 
+-/* "irq_log" (debug): the last 32 IRQs, oldest first: boottime us, INT level, events */
++/*
++ * "irq_log" (debug): the last 32 IRQs, oldest first: boottime, INT level and
++ * pending events in the handler, then what became of the event: "fetched +N
++ * us" (a GET_EVENT_INFO returned the interrupt bit N us later; interrupts
++ * that shared the bit share the read), "pending" or "dropped" (session
++ * boundary).
++ */
+ static ssize_t irq_log_show(struct device *dev, struct device_attribute *attr, char *buf)
+ {
+ 	struct ff_dev *ff = dev_get_drvdata(dev);
+@@ -744,10 +1003,17 @@ static ssize_t irq_log_show(struct device *dev, struct device_attribute *attr, c
+ 	for (i = 0; i < n; i++) {
+ 		unsigned int k = (total - n + i) % FF_IRQ_LOG;
+ 
+-		len += sysfs_emit_at(buf, len, "#%u %lld.%06lld line %d events 0x%x\n",
++		len += sysfs_emit_at(buf, len, "#%u %lld.%06lld line %d events 0x%x ",
+ 				     total - n + i + 1, ff->irq_log[k].us / 1000000,
+ 				     ff->irq_log[k].us % 1000000, ff->irq_log[k].line,
+ 				     ff->irq_log[k].events);
++		if (ff->irq_log[k].fetch_us == FF_IRQ_PENDING)
++			len += sysfs_emit_at(buf, len, "pending\n");
++		else if (ff->irq_log[k].fetch_us == FF_IRQ_DROPPED)
++			len += sysfs_emit_at(buf, len, "dropped\n");
++		else
++			len += sysfs_emit_at(buf, len, "fetched +%lld us\n",
++					     ff->irq_log[k].fetch_us - ff->irq_log[k].us);
+ 	}
+ 	return len;
+ }
+@@ -781,6 +1047,9 @@ static int ff_probe(struct platform_device *pdev)
+ 	atomic_set(&ff->irq_count, 0);
+ 	INIT_DELAYED_WORK(&ff->line_work, ff_line_work);
+ 	ff->line_last = -1;
++	ff->last_off_ms = -1;
++	ff->int_at_on = -1;
++	ff->rst_at_on = -1;
+ 	platform_set_drvdata(pdev, ff);
+ 
+ 	ff->pctl = devm_pinctrl_get(dev);
+@@ -791,6 +1060,9 @@ static int ff_probe(struct platform_device *pdev)
+ 	ff->irq_int = pinctrl_lookup_state(ff->pctl, "ff_pins_irq_as_int");
+ 	if (IS_ERR(ff->rst_high) || IS_ERR(ff->rst_low) || IS_ERR(ff->irq_int))
+ 		return dev_err_probe(dev, -EINVAL, "pinctrl states ff_pins_* missing\n");
++	ff->irq_nopull = pinctrl_lookup_state(ff->pctl, "ff_pins_irq_nopull");
++	if (IS_ERR(ff->irq_nopull))
++		ff->irq_nopull = NULL;
+ 
+ 	ff->vdd = devm_regulator_get_optional(dev, "vdd");
+ 	if (IS_ERR(ff->vdd)) {
+@@ -840,9 +1112,12 @@ static int ff_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret, "request_irq %d\n", ff->irq);
+ 	device_init_wakeup(dev, true);
+ 
+-	ff->ws = wakeup_source_register(dev, FF_DRV_NAME);
+-	if (!ff->ws)
+-		return -ENOMEM;
++	ff->ws_irq = wakeup_source_register(dev, FF_DRV_NAME "-irq");
++	ff->ws_hal = wakeup_source_register(dev, FF_DRV_NAME "-hal");
++	if (!ff->ws_irq || !ff->ws_hal) {
++		ret = -ENOMEM;
++		goto err_ws;
++	}
+ 
+ 	/* keep the sensor out of reset so the TEE can probe it any time */
+ 	ret = pinctrl_select_state(ff->pctl, ff->irq_int);
+@@ -858,8 +1133,8 @@ static int ff_probe(struct platform_device *pdev)
+ 	ff->misc.groups = ff_groups;
+ 	ret = misc_register(&ff->misc);
+ 	if (ret) {
+-		wakeup_source_unregister(ff->ws);
+-		return dev_err_probe(dev, ret, "misc_register\n");
++		dev_err_probe(dev, ret, "misc_register\n");
++		goto err_ws;
+ 	}
+ 	dev_set_drvdata(ff->misc.this_device, ff);
+ 	if (line_poll_ms && ff->irq_gpio)
+@@ -867,6 +1142,11 @@ static int ff_probe(struct platform_device *pdev)
+ 	dev_info(dev, "FocalTech fingerprint control device ready, irq %d trigger 0x%x%s\n",
+ 		 ff->irq, irq_get_trigger_type(ff->irq), ff->vdd ? ", vdd supply" : "");
+ 	return 0;
++
++err_ws:
++	wakeup_source_unregister(ff->ws_irq);
++	wakeup_source_unregister(ff->ws_hal);
++	return ret;
+ }
+ 
+ static void ff_remove(struct platform_device *pdev)
+@@ -882,7 +1162,8 @@ static void ff_remove(struct platform_device *pdev)
+ 	cancel_delayed_work_sync(&ff->rearm_work);
+ 	cancel_work_sync(&ff->uevent_work);
+ 	ff_set_power(ff, false);
+-	wakeup_source_unregister(ff->ws);
++	wakeup_source_unregister(ff->ws_irq);
++	wakeup_source_unregister(ff->ws_hal);
+ }
+ 
+ static const struct of_device_id ff_of_match[] = {
+-- 
+2.56.1
+

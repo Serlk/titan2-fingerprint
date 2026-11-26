@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: serlk <22211586+Serlk@users.noreply.github.com>
 Date: Thu, 12 Nov 2026 18:23:37 +0300
-Subject: [PATCH 2/5] tee: tkcore: Add SPDX license identifiers
+Subject: [PATCH 2/7] tee: tkcore: Add SPDX license identifiers
 
 The files of the TrustKernel driver carry the GPLv2 notice of their
 origin ("version 2 as published by the Free Software Foundation") but no
@@ -393,5 +393,5 @@ index df2d175b9de5..6f15c1d6fb84 100644
   * Copyright (c) 2015-2018 TrustKernel Incorporated
   * All Rights Reserved.
 -- 
-2.56.0
+2.56.1
 

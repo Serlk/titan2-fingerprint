@@ -14,12 +14,14 @@ The kernel side of the fingerprint reader is a patch series (`patches/`) against
 
 This directory:
 
-- `patches/`: the series as `git format-patch` files (5 patches):
+- `patches/`: the series as `git format-patch` files (7 patches):
   - `0001-tee-Add-the-TrustKernel-tkcore-driver.patch`
   - `0002-tee-tkcore-Add-SPDX-license-identifiers.patch`
   - `0003-firmware-arm_ffa-Optionally-declare-the-negotiated-v.patch`
   - `0004-Input-Add-a-FocalTech-fingerprint-sensor-control-dri.patch`
   - `0005-arm64-dts-mediatek-mt6878-titan2-Add-the-fingerprint.patch`
+  - `0006-Input-focaltech_fp-Session-wakeup-and-power-down-fix.patch`
+  - `0007-arm64-dts-mediatek-mt6878-titan2-Fingerprint-INT-pin.patch`
 - `titan2-fingerprint.config`: the kernel config fragment with these options.
 
 ## Building
@@ -34,11 +36,11 @@ https://github.com/Serlk/titan2-linux:
 
     git clone -b titan2 https://github.com/Serlk/titan2-linux linux
     cd linux
-    git checkout -b titan2-local 50a22e5003dd4a71f27f241069064799bf2a6a3c
+    git checkout -b titan2-local 035b459a3c6cc246eff2c9557ec8b0c78a3292a7
     git am ../../titan2-fingerprint/kernel/patches/*.patch
     cd ..
 
-The series was made with `git format-patch` on `titan2` commit `50a22e5003dd4a71f27f241069064799bf2a6a3c` (the `git checkout` line
+The series was made with `git format-patch` on `titan2` commit `035b459a3c6cc246eff2c9557ec8b0c78a3292a7` (the `git checkout` line
 above). A newer `titan2` usually takes it as well (`git checkout -b titan2-local titan2`); if
 `git am` stops, use the base commit. The series of titan2-camera, titan2-fingerprint and
 titan2-gnss touch different hunks and can be applied one after another on the same tree (tested

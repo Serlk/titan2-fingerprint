@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: serlk <22211586+Serlk@users.noreply.github.com>
 Date: Thu, 12 Nov 2026 18:23:22 +0300
-Subject: [PATCH 1/5] tee: Add the TrustKernel tkcore driver
+Subject: [PATCH 1/7] tee: Add the TrustKernel tkcore driver
 
 Port of the GPL TrustKernel T6 client driver (drivers/tee/tkcore, from the
 public MediaTek 6.1 device-modules tree of an MT6897 phone) that the
@@ -11798,5 +11798,5 @@ index 000000000000..df2d175b9de5
 +
 +#endif
 -- 
-2.56.0
+2.56.1
 

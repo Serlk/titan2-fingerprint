@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: serlk <22211586+Serlk@users.noreply.github.com>
 Date: Thu, 12 Nov 2026 18:23:39 +0300
-Subject: [PATCH 5/5] arm64: dts: mediatek: mt6878-titan2: Add the fingerprint
+Subject: [PATCH 5/7] arm64: dts: mediatek: mt6878-titan2: Add the fingerprint
  sensor and the TEE memory
 
 - reserved memory for the TrustKernel shared memory (tkcore_drv), placed
@@ -19,14 +19,13 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 107 insertions(+)
 
 diff --git a/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts b/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts
-index 235441353133..b52b78b59a1e 100644
+index b2944644361f..6e6efbae6e32 100644
 --- a/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts
-@@ -88,6 +88,62 @@ dpmaif_mem: dpmaif-memory {
- 			alloc-ranges = <0x1 0x0 0x0 0x30000000>;
+@@ -89,6 +89,19 @@ dpmaif_mem: dpmaif-memory {
  			no-map;
  		};
-+
+ 
 +		/*
 +		 * Normal world <-> TrustKernel TEE shared memory of tkcore_drv
 +		 * (drivers/tee/tkcore): the factory device tree reserves it the same way,
@@ -39,8 +38,14 @@ index 235441353133..b52b78b59a1e 100644
 +			alloc-ranges = <0x0 0x40000000 0x0 0x80000000>;
 +			no-map;
 +		};
-+	};
 +
+ 		/*
+ 		 * APU RISC-V config buffer and message share buffer, one page
+ 		 * each, and the APU IOMMU (M4U) tables: the 64 KiB level-1
+@@ -131,6 +144,49 @@ apu_log_mem: apu-log-memory {
+ 		};
+ 	};
+ 
 +	/*
 +	 * FocalTech fingerprint sensor on the TEE-owned SPI1: Linux only drives
 +	 * reset (GPIO1), the finger interrupt (GPIO18) and the HAL control
@@ -82,10 +87,12 @@ index 235441353133..b52b78b59a1e 100644
 +		pinctrl-1 = <&fp_reset_high_pins>;
 +		pinctrl-2 = <&fp_reset_low_pins>;
 +		pinctrl-3 = <&fp_irq_pins>;
- 	};
- 
++	};
++
  	/*
-@@ -309,6 +365,45 @@ pins-keys {
+ 	 * Nodes the stock LK requires when it completes the device tree
+ 	 * (titan2-docs: docs/lk-boot-requirements.md);
+@@ -350,6 +406,45 @@ pins-keys {
  			bias-pull-up;
  		};
  	};
@@ -131,7 +138,7 @@ index 235441353133..b52b78b59a1e 100644
  };
  
  /*
-@@ -817,6 +912,18 @@ mt6369_vtp: vtp {
+@@ -858,6 +953,18 @@ mt6369_vtp: vtp {
  				regulator-max-microvolt = <2800000>;
  			};
  
@@ -151,5 +158,5 @@ index 235441353133..b52b78b59a1e 100644
  			mt6369_vibr: vibr {
  				regulator-name = "mt6369_vibr";
 -- 
-2.56.0
+2.56.1
 

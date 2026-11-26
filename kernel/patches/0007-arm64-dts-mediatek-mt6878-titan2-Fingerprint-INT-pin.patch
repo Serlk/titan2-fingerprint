@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: serlk <22211586+Serlk@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 04:06:11 +0300
+Subject: [PATCH 7/7] arm64: dts: mediatek: mt6878-titan2: Fingerprint INT pin
+ state without pull
+
+The optional ff_pins_irq_nopull state for focaltech_fp's int_nopull_off
+experiment.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/mediatek/mt6878-unihertz-titan2.dts     | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts b/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts
+index 6e6efbae6e32..0b8ec2772ae6 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6878-unihertz-titan2.dts
+@@ -180,11 +180,12 @@ fingerprint {
+ 		 * on CLK/MOSI/MISO, pull-up on CS.
+ 		 */
+ 		pinctrl-names = "default", "ff_pins_reset_high", "ff_pins_reset_low",
+-				"ff_pins_irq_as_int";
++				"ff_pins_irq_as_int", "ff_pins_irq_nopull";
+ 		pinctrl-0 = <&fp_spi1_pins>;
+ 		pinctrl-1 = <&fp_reset_high_pins>;
+ 		pinctrl-2 = <&fp_reset_low_pins>;
+ 		pinctrl-3 = <&fp_irq_pins>;
++		pinctrl-4 = <&fp_irq_nopull_pins>;
+ 	};
+ 
+ 	/*
+@@ -430,6 +431,15 @@ pins-irq {
+ 		};
+ 	};
+ 
++	/* experiment (focaltech_fp int_nopull_off=1): INT while the sensor supply is off */
++	fp_irq_nopull_pins: fp-irq-nopull-pins {
++		pins-irq {
++			pinmux = <PINMUX_GPIO18__FUNC_GPIO18>;
++			input-enable;
++			bias-disable;
++		};
++	};
++
+ 	fp_spi1_pins: fp-spi1-pins {
+ 		pins-spi {
+ 			pinmux = <PINMUX_GPIO60__FUNC_SPI1_CLK>,
+-- 
+2.56.1
+
